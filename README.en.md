@@ -56,6 +56,39 @@ codex-relay run examples/sample_plan.yaml
 }
 ```
 
+### Copy-and-Paste Prompts for Your Orchestrator Agent
+
+Open **Codex Desktop** to your target project conversation (keep it visible, not minimized), then paste any of these into Antigravity, Claude Code, or any MCP-enabled orchestrator:
+
+#### 1. Plan first, then relay step-by-step live (Recommended)
+
+```text
+Inspect <project-path> and draft a step-by-step implementation plan.
+Once I approve the plan, use the codex-relay MCP (relay_send_and_wait) to send each step's prompt visibly to my live Codex Desktop window one baton at a time.
+After each turn finishes, verify the changes and run local tests; if verification fails, send the error back for rework, otherwise dispatch the next step until everything passes.
+```
+
+> Tip: For overnight unattended runs in Antigravity, prefix the prompt with `/goal` so the orchestrator keeps advancing without pausing between steps.
+
+#### 2. Send a single live prompt and wait for completion
+
+```text
+Use codex-relay's relay_send_and_wait to send the following prompt visibly to my active Codex Desktop window and summarize the reply once finished:
+"Inspect tests/ and run the test suite without modifying any code."
+```
+
+#### 3. Run a full YAML plan with local verification & checkpoint resume
+
+```text
+Turn this multi-stage task into a plan.yaml file (with verify_cmd on each step), and once I approve it, run it visibly inside my Codex Desktop window via codex-relay's relay_run_plan.
+```
+
+To resume after an interruption:
+
+```text
+Use codex-relay to resume the remaining steps from the generated .checkpoint.json file.
+```
+
 ## Testing
 
 ```bash

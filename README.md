@@ -106,6 +106,39 @@ codex-relay run examples/sample_plan.yaml --resume .codex-relay/relay_YYYYMMDDTH
 - `relay_run_plan`：按 YAML/JSON 计划执行多阶段接力与验收
 - `relay_status`：查询 Checkpoint 运行状态
 
+### 直接复制就能用的 3 种调用话术
+
+在接入 `codex-relay` MCP 后，先打开你的 **Codex 桌面端**并切换到目标项目会话窗口（不要最小化），然后在 Antigravity / Claude Code 等总控 AI 的任意新对话里直接复制以下话术即可：
+
+#### 1. 先定方案，再实时一棒接一棒推进（推荐）
+
+```text
+先帮我检查 <项目路径> 的现状并制定一份分阶段执行方案。
+等我确认方案后，你用 codex-relay MCP（relay_send_and_wait）一棒接一棒把每一步提示词实时发到我屏幕上的 Codex 桌面端执行；
+每轮等它完成后你帮我验收并跑测试，不通过就继续发报错让它修复，通过就发下一棒，直到全部完成。
+```
+
+> 提示：如果是过夜无人值守的长任务，在 Antigravity 中可以在上述话术开头加上 `/goal`，避免总控中途停下等待人工回复“继续”。
+
+#### 2. 单次发一条指令给 Codex 桌面端并等待结果
+
+```text
+用 codex-relay 的 relay_send_and_wait 把下面这条提示词实时发到我现在的 Codex 桌面端窗口，等它执行完后把结果汇总给我：
+“请检查 tests/ 目录并运行单测，不要修改代码。”
+```
+
+#### 3. 按 YAML 计划一键全自动跑完（带本地验收与断点续跑）
+
+```text
+先帮我把这份多步骤计划写成 plan.yaml（每步带上 verify_cmd 本地测试命令），确认后直接调用 codex-relay 的 relay_run_plan 实时驱动我的 Codex 桌面端跑完。
+```
+
+若中途中断，直接发送：
+
+```text
+用 codex-relay 从刚才生成的 .checkpoint.json 断点续跑剩下的步骤。
+```
+
 ## 运行测试
 
 ```bash
