@@ -30,7 +30,17 @@ def test_mcp_server_initialize_list_and_send_and_wait(tmp_path: Path) -> None:
     list_resp = server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
     assert list_resp is not None
     tool_names = {t["name"] for t in list_resp["result"]["tools"]}
-    assert {"relay_doctor", "relay_list_sessions", "relay_send_and_wait", "relay_run_plan", "relay_status"} <= tool_names
+    assert {
+        "relay_doctor",
+        "relay_list_sessions",
+        "relay_send_and_wait",
+        "relay_run_plan",
+        "relay_status",
+        "relay_iteration_init",
+        "relay_audit_run",
+        "relay_record_review",
+        "relay_iteration_status",
+    } <= tool_names
 
     call_resp = server.handle_request(
         {
@@ -49,3 +59,66 @@ def test_mcp_server_initialize_list_and_send_and_wait(tmp_path: Path) -> None:
     assert sc["status"] == "completed"
     assert sc["thread_id"] == tid
     assert "Hello via MCP" in sc["last_agent_message"]
+
+
+def test_mcp_autonomous_review_and_replan_tools(tmp_path: Path) -> None:
+    import sys
+
+    cfg = RelayConfig(codex_home=tmp_path / ".codex", state_dir=tmp_path / "state")
+    server = RelayMcpServer(cfg)
+
+    init_iter = server.call_tool(
+        "relay_iteration_init",
+        {
+            "goal": "Ship reliable parser",
+            "cwd": str(tmp_path),
+            "acceptance_criteria": ["Unit tests pass", "Edge cases handled"],
+            "target_score": 85,
+            "max_rounds": 3,
+        },
+    )
+    session_path = init_iter["session_path"]
+
+    audit_res = server.call_tool(
+        "relay_audit_run",
+        {
+            "cwd": str(tmp_path),
+            "checks": [f'"{sys.executable}" -c "print(\'ok\')"'],
+            "prefix": "round_01",
+        },
+    )
+    assert audit_res["all_required_checks_passed"] is True
+    assert Path(audit_res["audit_json_path"]).is_file()
+
+    rev1 = server.call_tool(
+        "relay_record_review",
+        {
+            "session_path": session_path,
+            "score": 74,
+            "verdict": "replan",
+            "summary": "Missing edge cases",
+            "gaps": ["Handle empty payload"],
+            "audit_json_path": audit_res["audit_json_path"],
+            "audit_md_path": audit_res["audit_md_path"],
+        },
+    )
+    assert rev1["should_continue"] is True
+    assert rev1["recommended_action"] == "replan_and_run_next_round"
+
+    rev2 = server.call_tool(
+        "relay_record_review",
+        {
+            "session_path": session_path,
+            "score": 90,
+            "verdict": "accept",
+            "summary": "High quality achieved",
+            "gaps": [],
+            "audit_json_path": audit_res["audit_json_path"],
+        },
+    )
+    assert rev2["should_continue"] is False
+    assert rev2["status"] == "accepted"
+
+    status = server.call_tool("relay_iteration_status", {"session_path": session_path})
+    assert status["status"] == "accepted"
+    assert len(status["rounds"]) == 2

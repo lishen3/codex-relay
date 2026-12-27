@@ -8,8 +8,10 @@ import sys
 from typing import Sequence
 
 from codex_relay import __version__
+from codex_relay.audit import collect_audit_bundle, save_audit_bundle
 from codex_relay.config import RelayConfig
 from codex_relay.drivers.cua_desktop import CuaDesktopDriver
+from codex_relay.iteration import load_iteration, run_cli_iteration_loop
 from codex_relay.mcp_server import RelayMcpServer
 from codex_relay.plan import load_plan
 from codex_relay.runner import RelayRunner
@@ -58,6 +60,45 @@ def _build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="Inspect a checkpoint JSON file.")
     p_status.add_argument("checkpoint", type=Path)
 
+    p_audit = sub.add_parser(
+        "audit",
+        help="Collect an objective workspace audit bundle (git diff, checks, checkpoint).",
+    )
+    p_audit.add_argument("--cwd", type=Path, default=Path.cwd(), help="Target repository directory.")
+    p_audit.add_argument(
+        "--check",
+        action="append",
+        default=[],
+        help="Verification command to run (repeatable).",
+    )
+    p_audit.add_argument("--checkpoint", type=Path, default=None, help="Optional checkpoint JSON to summarize.")
+    p_audit.add_argument("--base-ref", default=None, help="Optional git base ref for diff comparison.")
+    p_audit.add_argument("--out-dir", type=Path, default=None, help="Output directory for audit JSON/MD.")
+    p_audit.add_argument("--json", action="store_true", dest="as_json")
+
+    p_iter = sub.add_parser(
+        "iterate",
+        help="Run a multi-round Execute -> Audit -> External Review -> Re-Plan loop, or inspect an iteration session.",
+    )
+    p_iter.add_argument("--status", type=Path, default=None, help="Inspect an existing iteration session JSON.")
+    p_iter.add_argument("--goal", default=None, help="High-level goal description.")
+    p_iter.add_argument("--plan", type=Path, default=None, help="Initial round-1 YAML/JSON plan.")
+    p_iter.add_argument(
+        "--review-cmd",
+        default=None,
+        help="External reviewer command template using {audit_json}, {review_out}, {next_plan_out}.",
+    )
+    p_iter.add_argument("--cwd", type=Path, default=Path.cwd())
+    p_iter.add_argument("--check", action="append", default=[], help="Audit check command (repeatable).")
+    p_iter.add_argument("--criteria", action="append", default=[], help="Acceptance criterion (repeatable).")
+    p_iter.add_argument("--target-score", type=float, default=85.0)
+    p_iter.add_argument("--max-rounds", type=int, default=4)
+    p_iter.add_argument("--min-score-delta", type=float, default=3.0)
+    p_iter.add_argument("--stagnation-limit", type=int, default=2)
+    p_iter.add_argument("--thread-id", default=None)
+    p_iter.add_argument("--state-dir", type=Path, default=None)
+    p_iter.add_argument("--json", action="store_true", dest="as_json")
+
     sub.add_parser("mcp", help="Run codex-relay as a stdio MCP server.")
     return parser
 
@@ -105,6 +146,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "status":
         state = load_checkpoint(args.checkpoint)
         print(json.dumps(state.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "audit":
+        cwd = args.cwd.expanduser().resolve()
+        bundle = collect_audit_bundle(
+            cwd,
+            checks=args.check,
+            checkpoint_path=args.checkpoint,
+            base_ref=args.base_ref,
+        )
+        out_dir = (
+            args.out_dir.expanduser().resolve()
+            if args.out_dir
+            else config.resolved_state_dir(cwd) / "audits"
+        )
+        audit_json, audit_md = save_audit_bundle(bundle, out_dir)
+        payload = bundle.to_dict()
+        payload["audit_json_path"] = str(audit_json)
+        payload["audit_md_path"] = str(audit_md)
+        if args.as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Audit {bundle.audit_id}: required_checks_passed={bundle.all_required_checks_passed}, "
+                f"changed_files={len(bundle.changed_files)}"
+            )
+            print(f"JSON:     {audit_json}")
+            print(f"Markdown: {audit_md}")
+        return 0 if bundle.all_required_checks_passed else 1
+
+    if args.command == "iterate" and args.status is not None:
+        session = load_iteration(args.status.expanduser().resolve())
+        print(json.dumps(session.to_dict(), ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "watch":
@@ -217,6 +291,41 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"Checkpoint: {summary.checkpoint_path}")
                 print(f"Report:     {summary.report_path}")
             return 0 if summary.status == "completed" else 1
+
+        if args.command == "iterate":
+            if not args.goal or args.plan is None or not args.review_cmd:
+                parser.error("iterate requires --goal, --plan, and --review-cmd (or use --status <session.json>).")
+            cwd = args.cwd.expanduser().resolve()
+            state_dir = (
+                args.state_dir.expanduser().resolve()
+                if args.state_dir
+                else config.resolved_state_dir(cwd)
+            )
+            result = run_cli_iteration_loop(
+                runner,
+                goal=args.goal,
+                initial_plan_path=args.plan,
+                review_cmd=args.review_cmd,
+                cwd=cwd,
+                state_dir=state_dir,
+                audit_checks=args.check,
+                acceptance_criteria=args.criteria,
+                target_score=args.target_score,
+                max_rounds=args.max_rounds,
+                min_score_delta=args.min_score_delta,
+                stagnation_limit=args.stagnation_limit,
+                thread_id=args.thread_id,
+            )
+            if args.as_json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"Iteration {result['iteration_id']}: status={result['status']}, "
+                    f"rounds={result['rounds_completed']}, final_score={result['final_score']}"
+                )
+                print(f"Session: {result['session_path']}")
+                print(f"Report:  {result['report_path']}")
+            return 0 if result["status"] == "accepted" else 1
 
     return 1
 

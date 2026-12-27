@@ -7,9 +7,11 @@ import sys
 from typing import Any
 
 from codex_relay import __version__
+from codex_relay.audit import collect_audit_bundle, save_audit_bundle
 from codex_relay.config import RelayConfig
 from codex_relay.drivers.base import RelayDriver
 from codex_relay.drivers.cua_desktop import CuaDesktopDriver
+from codex_relay.iteration import create_iteration, load_iteration, record_round_review
 from codex_relay.plan import load_plan
 from codex_relay.runner import RelayRunner
 from codex_relay.state import load_checkpoint
@@ -71,6 +73,109 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {"checkpoint_path": {"type": "string", "minLength": 1}},
             "required": ["checkpoint_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "relay_iteration_init",
+        "description": (
+            "Initialize a persistent multi-round autonomous review & re-plan session with "
+            "target_score, max_rounds, and stagnation guardrails."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "minLength": 1},
+                "cwd": {"type": "string", "minLength": 1},
+                "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+                "target_score": {"type": "number", "minimum": 0, "maximum": 100, "default": 85},
+                "max_rounds": {"type": "integer", "minimum": 1, "maximum": 20, "default": 4},
+                "min_score_delta": {"type": "number", "minimum": 0, "default": 3},
+                "stagnation_limit": {"type": "integer", "minimum": 0, "maximum": 10, "default": 2},
+                "thread_id": {"type": "string"},
+                "state_dir": {"type": "string"},
+            },
+            "required": ["goal", "cwd"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "relay_audit_run",
+        "description": (
+            "Collect an objective post-round audit bundle (git status/diff, local verification "
+            "checks, and optional checkpoint summary) and persist JSON + Markdown review sheets."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cwd": {"type": "string", "minLength": 1},
+                "checks": {
+                    "type": "array",
+                    "items": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "name": {"type": "string"},
+                                    "cmd": {"type": "string", "minLength": 1},
+                                    "required": {"type": "boolean", "default": True},
+                                    "timeout_sec": {"type": "number", "minimum": 1, "default": 300},
+                                    "cwd": {"type": "string"},
+                                },
+                                "required": ["cmd"],
+                                "additionalProperties": False,
+                            },
+                        ]
+                    },
+                },
+                "checkpoint_path": {"type": "string"},
+                "base_ref": {"type": "string"},
+                "max_diff_chars": {"type": "integer", "minimum": 0, "default": 16000},
+                "output_dir": {"type": "string"},
+                "prefix": {"type": "string"},
+                "notes": {"type": "string"},
+            },
+            "required": ["cwd"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "relay_record_review",
+        "description": (
+            "Record an orchestrator's completion score (0-100), identified gaps, and verdict "
+            "(accept/replan/escalate) for a completed round; enforces anti-loop & check guardrails "
+            "and returns whether to re-plan and run the next round."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_path": {"type": "string", "minLength": 1},
+                "score": {"type": "number", "minimum": 0, "maximum": 100},
+                "verdict": {"type": "string", "enum": ["accept", "replan", "escalate"]},
+                "summary": {"type": "string"},
+                "met_criteria": {"type": "array", "items": {"type": "string"}},
+                "gaps": {"type": "array", "items": {"type": "string"}},
+                "next_plan_rationale": {"type": "string"},
+                "plan_path": {"type": "string"},
+                "checkpoint_path": {"type": "string"},
+                "audit_json_path": {"type": "string"},
+                "audit_md_path": {"type": "string"},
+                "required_checks_passed": {"type": "boolean"},
+                "changed_files_count": {"type": "integer", "minimum": 0},
+                "thread_id": {"type": "string"},
+            },
+            "required": ["session_path", "score", "verdict"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "relay_iteration_status",
+        "description": "Read a persistent multi-round iteration session file and return its full evolution history.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"session_path": {"type": "string", "minLength": 1}},
+            "required": ["session_path"],
             "additionalProperties": False,
         },
     },
@@ -178,6 +283,80 @@ class RelayMcpServer:
         if name == "relay_status":
             state = load_checkpoint(Path(str(args["checkpoint_path"])))
             return state.to_dict()
+
+        if name == "relay_iteration_init":
+            cwd = Path(str(args["cwd"])).expanduser().resolve()
+            state_dir = (
+                Path(str(args["state_dir"])).expanduser().resolve()
+                if args.get("state_dir")
+                else self.config.resolved_state_dir(cwd)
+            )
+            session, session_path, report_path = create_iteration(
+                goal=str(args["goal"]),
+                cwd=cwd,
+                state_dir=state_dir,
+                acceptance_criteria=args.get("acceptance_criteria"),
+                target_score=float(args.get("target_score", 85.0)),
+                max_rounds=int(args.get("max_rounds", 4)),
+                min_score_delta=float(args.get("min_score_delta", 3.0)),
+                stagnation_limit=int(args.get("stagnation_limit", 2)),
+                thread_id=args.get("thread_id"),
+            )
+            return {
+                "iteration_id": session.iteration_id,
+                "status": session.status,
+                "goal": session.goal,
+                "cwd": session.cwd,
+                "target_score": session.target_score,
+                "max_rounds": session.max_rounds,
+                "min_score_delta": session.min_score_delta,
+                "stagnation_limit": session.stagnation_limit,
+                "session_path": str(session_path),
+                "report_path": str(report_path),
+            }
+
+        if name == "relay_audit_run":
+            cwd = Path(str(args["cwd"])).expanduser().resolve()
+            bundle = collect_audit_bundle(
+                cwd,
+                checks=args.get("checks"),
+                checkpoint_path=args.get("checkpoint_path"),
+                base_ref=args.get("base_ref"),
+                max_diff_chars=int(args.get("max_diff_chars", 16000)),
+                notes=str(args.get("notes") or ""),
+            )
+            out_dir = (
+                Path(str(args["output_dir"])).expanduser().resolve()
+                if args.get("output_dir")
+                else self.config.resolved_state_dir(cwd) / "audits"
+            )
+            audit_json, audit_md = save_audit_bundle(bundle, out_dir, prefix=args.get("prefix"))
+            data = bundle.to_dict()
+            data["audit_json_path"] = str(audit_json)
+            data["audit_md_path"] = str(audit_md)
+            return data
+
+        if name == "relay_record_review":
+            return record_round_review(
+                Path(str(args["session_path"])).expanduser().resolve(),
+                score=float(args["score"]),
+                verdict=str(args["verdict"]),
+                summary=str(args.get("summary") or ""),
+                met_criteria=args.get("met_criteria"),
+                gaps=args.get("gaps"),
+                next_plan_rationale=str(args.get("next_plan_rationale") or ""),
+                plan_path=args.get("plan_path"),
+                checkpoint_path=args.get("checkpoint_path"),
+                audit_json_path=args.get("audit_json_path"),
+                audit_md_path=args.get("audit_md_path"),
+                required_checks_passed=args.get("required_checks_passed"),
+                changed_files_count=args.get("changed_files_count"),
+                thread_id=args.get("thread_id"),
+            )
+
+        if name == "relay_iteration_status":
+            session = load_iteration(Path(str(args["session_path"])).expanduser().resolve())
+            return session.to_dict()
 
         raise ValueError(f"Unknown tool: {name}")
 

@@ -2,7 +2,7 @@
 
 English | [简体中文](README.md)
 
-**Real-time visible desktop relay orchestrator for Codex Desktop.** Drive your live Codex Desktop window step by step, watch prompts and responses stream in real time, detect turn completion reliably from `~/.codex/sessions/*.jsonl`, and automatically run local verification & rework loops until multi-hour projects finish.
+**Real-time visible desktop relay & autonomous review/re-plan orchestrator for Codex Desktop.** Drive your live Codex Desktop window step by step, watch prompts and responses stream in real time, detect turn completion reliably from `~/.codex/sessions/*.jsonl`, and let an orchestrator AI (like Antigravity) **collect objective post-round audit bundles (git diff + verification matrix), score completion quality, and autonomously formulate follow-up improvement plans** until your target quality bar is reached.
 
 ## Why `codex-relay`?
 
@@ -15,23 +15,29 @@ When running long, multi-stage engineering projects in Codex Desktop:
 
 ```mermaid
 flowchart LR
-    Plan["YAML/JSON Plan<br/>or Orchestrator AI (MCP)"] --> Runner["RelayRunner State Machine"]
+    Plan["Multi-Step Plan<br/>(Orchestrator AI / YAML)"] --> Runner["RelayRunner State Machine"]
     Runner -->|"1. Visible GUI input<br/>(cua-driver AX + clipboard)"| Desktop["Codex Desktop Window<br/>Live streaming execution"]
     Desktop -->|"2. Appends native turn events"| Rollout["~/.codex/sessions/**/rollout-*.jsonl"]
     Rollout -->|"3. Read-only watch task_started / task_complete"| Watcher["RolloutWatcher"]
     Watcher -->|"4. Structured reply & timing"| Runner
-    Runner -->|"5. Run local verify_cmd"| Verify["Local Verifier (pytest / build / lint)"]
+    Runner -->|"5. Per-step verify_cmd"| Verify["Local Verifier (pytest / build / lint)"]
     Verify -->|"Fail: auto-send error excerpt for rework"| Runner
-    Verify -->|"Pass: atomic checkpoint & next step"| Runner
+    Verify -->|"Round complete"| Audit["AuditBundle Collector<br/>(git diff + checks + checkpoint)"]
+    Audit -->|"6. Independent completion review (0-100)"| Review["Orchestrator Review / review_cmd"]
+    Review -->|"Below target & within guardrails:<br/>re-plan next round from open gaps"| Plan
+    Review -->|"Accepted / Guardrail stop"| Done["Multi-Round Evolution Report"]
 ```
 
 ## Key Features
 
-- **Visible real-time dispatch with zero writer-lock conflicts**: Locates the Codex Desktop window and composer input via [`cua-driver`](https://cua.ai/docs/cua-driver) accessibility trees and pastes Unicode/multi-line prompts cleanly (with automatic clipboard save/restore).
-- **Dual-signal completion detection**: Snapshots a `RolloutBaseline` before sending, waits for `event_msg:task_started` acknowledgment, then resolves on `event_msg:task_complete` / `turn_aborted` cross-checked against UI busy state.
-- **Automated local verification & rework**: Run any `verify_cmd` after each step; on non-zero exit, feed a bounded error excerpt back to Codex up to `max_retries` times with consecutive-failure circuit breaking.
-- **Atomic checkpoints & Markdown reports**: Resume interrupted multi-hour runs via `--resume` without repeating passed steps.
-- **CLI + Zero-dependency stdio MCP Server**: Use standalone from the terminal or plug directly into Antigravity, Claude Code, or any MCP-compatible orchestrator.
+- **Visible real-time dispatch with zero writer-lock conflicts**: Locates the Codex Desktop window and composer input via [`cua-driver`](https://cua.ai/docs/cua-driver) accessibility trees (with adaptive long-chat retry) and pastes Unicode/multi-line prompts cleanly.
+- **Dual-signal completion detection**: Snapshots `RolloutBaseline` across all known rollout file sizes before sending (zero stale replay when resuming older threads), then resolves on `event_msg:task_complete` / `turn_aborted`.
+- **Per-step verification & rework**: Run any `verify_cmd` after each step with bounded auto-rework retries.
+- **v0.2.0 Autonomous Review & Re-Plan Loop (`Plan -> Execute -> Audit -> Re-Plan`)**:
+  - **Objective Audit Engine** (`codex-relay audit` / `relay_audit_run`): captures `git status`, `diff --stat`, `diff --check`, diff excerpt, local check matrix, and checkpoint summary into atomic JSON + Markdown bundles.
+  - **Anti-Loop Iteration State Machine** (`relay_iteration_init` / `relay_record_review` / `relay_iteration_status` / `codex-relay iterate`): enforces 4 guardrails (required checks must pass, `score >= target_score`, `max_rounds` cap, and consecutive stagnation early-stop) and renders Round 1 -> Round N score & gap evolution reports.
+  - **Bundled Antigravity Skill**: install [skills/codex-relay-autoloop/SKILL.md](skills/codex-relay-autoloop/SKILL.md) into `~/.gemini/config/skills/codex-relay-autoloop/SKILL.md` so any new Antigravity session automatically runs the closed-loop review-and-replan protocol.
+- **CLI + Zero-dependency stdio MCP Server** (9 tools total).
 
 ## Quick Start
 
@@ -60,7 +66,19 @@ codex-relay run examples/sample_plan.yaml
 
 Open **Codex Desktop** to your target project conversation (keep it visible, not minimized), then paste any of these into Antigravity, Claude Code, or any MCP-enabled orchestrator:
 
-#### 1. Plan first, then relay step-by-step live (Recommended)
+#### 1. Autonomous Review & Re-Plan Closed Loop (Highest Completion Quality — Recommended)
+
+```text
+Drive <project-path> to achieve <goal> with high production quality using codex-relay's closed-loop review workflow:
+1. Initialize an iteration session via relay_iteration_init with concrete acceptance criteria, target_score=88, and max_rounds=4.
+2. Draft Round 1's plan (wait for my approval), then dispatch it visibly to my live Codex Desktop window via relay_run_plan / relay_send_and_wait.
+3. After each round completes, collect objective evidence with relay_audit_run (git diff + local tests), review the real code and test output, and score completion via relay_record_review.
+4. While below target and within guardrails, autonomously formulate a targeted follow-up plan for the open gaps and run the next round until accepted, then summarize the multi-round evolution report.
+```
+
+> Tip: Copy `skills/codex-relay-autoloop/SKILL.md` into `~/.gemini/config/skills/codex-relay-autoloop/SKILL.md` so Antigravity activates this protocol automatically. Prefix with `/goal` for unattended overnight runs.
+
+#### 2. Plan first, then relay step-by-step live
 
 ```text
 Inspect <project-path> and draft a step-by-step implementation plan.

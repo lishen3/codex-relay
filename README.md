@@ -2,7 +2,7 @@
 
 [English](README.en.md) | 简体中文
 
-**Codex 桌面端实时可见接力编排器**：直接接管本机 Codex 桌面端窗口，分步骤发送提示词、实时在屏幕上看到 Codex 思考与执行、通过底层 `~/.codex/sessions/*.jsonl` 事件流精准判停，并自动执行本地测试验收与失败返工，直到整个长耗时项目完成。
+**Codex 桌面端实时可见接力与自主迭代编排器**：直接接管本机 Codex 桌面端窗口，分步骤发送提示词、实时在屏幕上看到 Codex 思考与执行、通过底层 `~/.codex/sessions/*.jsonl` 事件流精准判停；在每轮方案执行完成后，支持总控 AI（如 Antigravity）**自动采集客观证据包（diff + 测试矩阵）、审查完成度并打分、识别缺口后自主重新制定下一轮改进方案继续接力**，直到达到目标完成度与高质量效果。
 
 ## 为什么做 `codex-relay`？
 
@@ -15,24 +15,29 @@
 
 ```mermaid
 flowchart LR
-    Plan["YAML/JSON 多步骤计划<br/>或总控 AI (MCP)"] --> Runner["RelayRunner 主控状态机"]
+    Plan["多步骤方案<br/>(总控 AI / YAML)"] --> Runner["RelayRunner 主控状态机"]
     Runner -->|"1. 实时可见输入<br/>(cua-driver 无障碍树+剪贴板)"| Desktop["Codex Desktop 桌面端窗口<br/>人眼实时可见流式执行"]
     Desktop -->|"2. 写入原生会话事件"| Rollout["~/.codex/sessions/**/rollout-*.jsonl"]
     Rollout -->|"3. 只读监听 task_started / task_complete"| Watcher["RolloutWatcher 精准判停"]
     Watcher -->|"4. 返回完整回复与耗时"| Runner
-    Runner -->|"5. 运行本地验收命令"| Verify["Verifier (pytest / build / lint)"]
-    Verify -->|"失败: 自动带报错回传返工"| Runner
-    Verify -->|"通过: 写 Checkpoint 并递出下一棒"| Runner
+    Runner -->|"5. 单步本地验收"| Verify["Verifier (pytest / build / lint)"]
+    Verify -->|"失败: 带报错回传返工"| Runner
+    Verify -->|"整轮完成"| Audit["AuditBundle 客观取证<br/>(git diff + 检查矩阵 + Checkpoint)"]
+    Audit -->|"6. 审查完成度与打分 (0-100)"| Review["总控 AI 自主审查 / review_cmd"]
+    Review -->|"未达标 & 未触达护栏:<br/>基于缺口重新制定下一轮方案"| Plan
+    Review -->|"达标 / 触达护栏"| Done["输出多轮演进总报告"]
 ```
 
 ## 核心特性
 
-- **实时可见接管，零刷新、零写锁冲突**：通过 [`cua-driver`](https://cua.ai/docs/cua-driver) 识别 Codex 桌面端窗口与无障碍树输入框，采用剪贴板无损粘贴（完美支持中文与多行长提示词，自动备份/恢复原剪贴板），全程在 Codex 桌面端实时可见。
-- **底层事件流精准判停（Dual-Signal Detection）**：发送前拍摄 `RolloutBaseline` 快照，发送后监听 `event_msg:task_started` 确认收到、监听 `event_msg:task_complete` / `turn_aborted` 精准判停，并辅以界面“停止生成”按钮状态双校验，绝不误发抢发。
-- **自动验收 + 失败返工闭环**：每一步可配置本地 `verify_cmd`（如 `pytest`、`colcon build`、`git diff --check`）；验收失败时自动截取报错回传给 Codex 修复（支持 `max_retries` 次数上限与连续失败熔断）。
-- **原子 Checkpoint 断点续跑 + 运行报告**：每一步自动原子落盘 `.checkpoint.json`，中断后 `--resume` 无缝跳过已完成步骤；运行结束自动生成 `.report.md` 汇总报告。
-- **安全护栏**：发送前自动检测 Codex 是否仍在生成（停止按钮）或被外部应用锁定（重试提示），避免打断正在运行的任务。
-- **双形态接入（CLI + 零依赖 stdio MCP Server）**：既可独立命令行挂机运行，也可直接作为 MCP Server 接入 Antigravity、Claude Code 等总控 Agent，让总控在对话里直接驱动你的 Codex 桌面端。
+- **实时可见接管，零刷新、零写锁冲突**：通过 [`cua-driver`](https://cua.ai/docs/cua-driver) 识别 Codex 桌面端窗口与无障碍树输入框（支持长对话自动扩超时重试），采用剪贴板无损粘贴，全程在 Codex 桌面端实时可见。
+- **底层事件流精准判停（Dual-Signal Detection）**：发送前拍摄 `RolloutBaseline` 快照（含全量已知会话字节偏移，切回旧会话亦零历史误判），发送后监听 `task_started` / `task_complete` / `turn_aborted` 并辅以界面“停止生成”按钮双校验。
+- **单步验收 + 自动返工闭环**：每一步可配置本地 `verify_cmd`，失败自动截取报错回传给 Codex 修复。
+- **v0.2.0 自主完成度审查与迭代再规划闭环（Plan → Execute → Audit → Re-Plan）**：
+  - `AuditBundle` 客观取证引擎（`codex-relay audit` / `relay_audit_run`）：自动汇总 `git status/diff --stat/diff --check`、自定义检查矩阵与 Checkpoint 统计，防止总控 AI 轻信口头汇报；
+  - `IterationSession` 多轮演进状态机（`relay_iteration_init` / `relay_record_review` / `relay_iteration_status` / `codex-relay iterate`）：内置 **4 重防死循环护栏**（必选检查全绿门控、目标分值门控、最大轮数上限、连续停滞早停），自动生成 Round 1 → Round N 得分与缺口收敛报告；
+  - 随仓附带 Antigravity 专属闭环技能 [skills/codex-relay-autoloop/SKILL.md](skills/codex-relay-autoloop/SKILL.md)，装入 `~/.gemini/config/skills/` 后任意新对话自动按闭环协议自主打磨项目。
+- **原子 Checkpoint 断点续跑 + 双形态接入（CLI + 零依赖 stdio MCP Server）**：支持独立挂机运行或接入 Antigravity / Claude Code。
 
 ## 环境要求
 
@@ -99,18 +104,37 @@ codex-relay run examples/sample_plan.yaml --resume .codex-relay/relay_YYYYMMDDTH
 }
 ```
 
-暴露工具：
-- `relay_doctor`：检查桌面驱动与 Codex 窗口状态
-- `relay_list_sessions`：列出本地 Codex 会话
-- `relay_send_and_wait`：实时向桌面端发送一条提示词并等待 `task_complete`
-- `relay_run_plan`：按 YAML/JSON 计划执行多阶段接力与验收
-- `relay_status`：查询 Checkpoint 运行状态
+暴露工具（共 9 个）：
+- **基础实时接力**：
+  - `relay_doctor`：检查桌面驱动与 Codex 窗口状态
+  - `relay_list_sessions`：列出本地 Codex 会话
+  - `relay_send_and_wait`：实时向桌面端发送一条提示词并等待 `task_complete`
+  - `relay_run_plan`：按 YAML/JSON 计划执行多阶段接力与验收
+  - `relay_status`：查询 Checkpoint 运行状态
+- **v0.2.0 自主完成度审查与多轮再规划闭环**：
+  - `relay_iteration_init`：初始化多轮迭代目标会话（设定验收标准、`target_score`、`max_rounds` 与停滞护栏）
+  - `relay_audit_run`：自动采集本轮客观证据包（git diff + 本地检查矩阵 + Checkpoint 摘要）
+  - `relay_record_review`：记录总控的完成度评分、缺口清单与裁决（`accept / replan / escalate`），自动执行防死循环护栏并返回是否继续再规划下一轮
+  - `relay_iteration_status`：查询多轮迭代的演进曲线与历史审查记录
 
-### 直接复制就能用的 3 种调用话术
+### 直接复制就能用的 4 种调用话术
 
 在接入 `codex-relay` MCP 后，先打开你的 **Codex 桌面端**并切换到目标项目会话窗口（不要最小化），然后在 Antigravity / Claude Code 等总控 AI 的任意新对话里直接复制以下话术即可：
 
-#### 1. 先定方案，再实时一棒接一棒推进（推荐）
+#### 1. 高完成度自主迭代闭环（执行 → 自主审查打分 → 再定方案 → 再接力，最推荐！）
+
+```text
+请帮我推进 <项目路径> 的 <核心目标>，最终要达到高质量可交付效果。
+请使用 codex-relay 的多轮自主审查闭环：
+1. 先用 relay_iteration_init 设定验收标准、目标分值 88 分和最多 4 轮迭代上限；
+2. 制定第 1 轮方案（等我确认后），通过 relay_run_plan / relay_send_and_wait 实时驱动我屏幕上的 Codex 桌面端执行；
+3. 每轮结束后，必须调用 relay_audit_run 抓取真实 git diff 与本地测试结果，由你亲自逐项审查完成度并调用 relay_record_review 打分；
+4. 如果还没达标且未触发停滞/轮次护栏，请你直接针对发现的缺口自主制定下一轮改进方案并继续实时发给 Codex 执行，循环打磨直到真正达标后给我汇总多轮演进报告。
+```
+
+> 提示：将仓库中的 `skills/codex-relay-autoloop/SKILL.md` 复制到 `~/.gemini/config/skills/codex-relay-autoloop/SKILL.md` 后，Antigravity 会自动内置上述闭环规范。过夜无人值守时可在开头加上 `/goal`。
+
+#### 2. 先定方案，再实时一棒接一棒推进
 
 ```text
 先帮我检查 <项目路径> 的现状并制定一份分阶段执行方案。
@@ -118,16 +142,14 @@ codex-relay run examples/sample_plan.yaml --resume .codex-relay/relay_YYYYMMDDTH
 每轮等它完成后你帮我验收并跑测试，不通过就继续发报错让它修复，通过就发下一棒，直到全部完成。
 ```
 
-> 提示：如果是过夜无人值守的长任务，在 Antigravity 中可以在上述话术开头加上 `/goal`，避免总控中途停下等待人工回复“继续”。
-
-#### 2. 单次发一条指令给 Codex 桌面端并等待结果
+#### 3. 单次发一条指令给 Codex 桌面端并等待结果
 
 ```text
 用 codex-relay 的 relay_send_and_wait 把下面这条提示词实时发到我现在的 Codex 桌面端窗口，等它执行完后把结果汇总给我：
 “请检查 tests/ 目录并运行单测，不要修改代码。”
 ```
 
-#### 3. 按 YAML 计划一键全自动跑完（带本地验收与断点续跑）
+#### 4. 按 YAML 计划一键全自动跑完（带本地验收与断点续跑）
 
 ```text
 先帮我把这份多步骤计划写成 plan.yaml（每步带上 verify_cmd 本地测试命令），确认后直接调用 codex-relay 的 relay_run_plan 实时驱动我的 Codex 桌面端跑完。
