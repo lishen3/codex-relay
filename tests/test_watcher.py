@@ -18,10 +18,10 @@ def _append(path: Path, obj: dict) -> None:
 
 def test_parse_ignores_incomplete_trailing_line(tmp_path: Path) -> None:
     p = tmp_path / "rollout.jsonl"
-    p.write_text('{"type":"session_meta","payload":{"id":"t1"}}\n{"type":"event_msg"', encoding="utf-8")
+    p.write_bytes(b'{"type":"session_meta","payload":{"id":"t1"}}\n{"type":"event_msg"')
     events, offset = parse_rollout_events(p, 0)
     assert len(events) == 1
-    assert offset == len('{"type":"session_meta","payload":{"id":"t1"}}\n'.encode("utf-8"))
+    assert offset == len(b'{"type":"session_meta","payload":{"id":"t1"}}\n')
 
     # Finish writing the trailing line and verify incremental read picks it up.
     with p.open("ab") as fh:
