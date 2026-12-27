@@ -38,7 +38,7 @@ def test_runner_auto_rework_loop_succeeds_on_second_attempt(tmp_path: Path) -> N
     watcher = RolloutWatcher(codex_home)
     runner = RelayRunner(driver, watcher, _make_config(codex_home, tmp_path / "state"))
 
-    verify_cmd = f'{sys.executable} -c "import pathlib,sys; sys.exit(0 if pathlib.Path({str(flag_file)!r}).exists() else 1)"'
+    verify_cmd = f'"{sys.executable}" -c "import pathlib,sys; sys.exit(0 if pathlib.Path({flag_file.as_posix()!r}).exists() else 1)"'
     plan = RelayPlan(
         name="rework-test",
         cwd=str(tmp_path),
@@ -69,7 +69,7 @@ def test_runner_stops_on_failure_and_resumes_from_checkpoint(tmp_path: Path) -> 
     watcher = RolloutWatcher(codex_home)
     runner = RelayRunner(driver, watcher, _make_config(codex_home, tmp_path / "state"))
 
-    verify_cmd = f'{sys.executable} -c "import pathlib,sys; sys.exit(0 if pathlib.Path({str(ready_file)!r}).exists() else 2)"'
+    verify_cmd = f'"{sys.executable}" -c "import pathlib,sys; sys.exit(0 if pathlib.Path({ready_file.as_posix()!r}).exists() else 2)"'
     plan = RelayPlan(
         name="resume-test",
         cwd=str(tmp_path),

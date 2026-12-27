@@ -1,6 +1,6 @@
 # codex-relay
 
-English | [简体中文](README.md)
+English | [简体中文](README.md) · **[Linux Guide](docs/LINUX.md)** | **[Windows Guide](docs/WINDOWS.md)**
 
 **Real-time visible desktop relay & autonomous review/re-plan orchestrator for Codex Desktop.** Drive your live Codex Desktop window step by step, watch prompts and responses stream in real time, detect turn completion reliably from `~/.codex/sessions/*.jsonl`, and let an orchestrator AI (like Antigravity) **collect objective post-round audit bundles (git diff + verification matrix), score completion quality, and autonomously formulate follow-up improvement plans** until your target quality bar is reached.
 
@@ -38,6 +38,13 @@ flowchart LR
   - **Anti-Loop Iteration State Machine** (`relay_iteration_init` / `relay_record_review` / `relay_iteration_status` / `codex-relay iterate`): enforces 4 guardrails (required checks must pass, `score >= target_score`, `max_rounds` cap, and consecutive stagnation early-stop) and renders Round 1 -> Round N score & gap evolution reports.
   - **Bundled Antigravity Skill**: install [skills/codex-relay-autoloop/SKILL.md](skills/codex-relay-autoloop/SKILL.md) into `~/.gemini/config/skills/codex-relay-autoloop/SKILL.md` so any new Antigravity session automatically runs the closed-loop review-and-replan protocol.
 - **CLI + Zero-dependency stdio MCP Server** (9 tools total).
+
+## Platform Editions (Dedicated Linux & Windows Drivers)
+
+Starting in `v0.3.0`, platform-specific desktop drivers, installers, and MCP configs are cleanly separated (`--platform auto|linux|windows` or `CODEX_RELAY_PLATFORM`):
+
+- **Linux (`linux-cua`)**: X11 + AT-SPI2 — see [docs/LINUX.md](docs/LINUX.md) and [examples/mcp_config.linux.json](examples/mcp_config.linux.json).
+- **Windows (`windows-cua`)**: Windows 10/11 UI Automation (`Edit`/`TextBox`/`Document`, `.exe` normalization, WinGet/LocalAppData lookup, PowerShell installer `scripts/windows/install.ps1`) — see [docs/WINDOWS.md](docs/WINDOWS.md) and [examples/mcp_config.windows.json](examples/mcp_config.windows.json).
 
 ## Quick Start
 

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "codex-relay": {
+      "command": "codex-relay",
+      "args": ["--platform", "windows", "mcp"],
+      "env": {
+        "CODEX_RELAY_PLATFORM": "windows"
+      }
+    }
+  }
+}

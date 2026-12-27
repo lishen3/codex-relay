@@ -10,7 +10,7 @@ from typing import Sequence
 from codex_relay import __version__
 from codex_relay.audit import collect_audit_bundle, save_audit_bundle
 from codex_relay.config import RelayConfig
-from codex_relay.drivers.cua_desktop import CuaDesktopDriver
+from codex_relay.drivers.factory import create_desktop_driver, resolve_platform
 from codex_relay.iteration import load_iteration, run_cli_iteration_loop
 from codex_relay.mcp_server import RelayMcpServer
 from codex_relay.plan import load_plan
@@ -27,6 +27,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--codex-home", type=Path, default=None, help="Override ~/.codex path.")
     parser.add_argument("--cua-bin", default="cua-driver", help="Path or binary name for cua-driver.")
+    parser.add_argument(
+        "--platform",
+        choices=("auto", "linux", "windows"),
+        default=None,
+        help="Explicitly select platform driver ('linux' or 'windows'); defaults to auto-detect.",
+    )
 
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -110,6 +116,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = RelayConfig(cua_driver_bin=args.cua_bin)
     if args.codex_home is not None:
         config.codex_home = args.codex_home.expanduser()
+    if args.platform is not None:
+        config.platform_mode = args.platform
 
     watcher = RolloutWatcher(config.codex_home)
 
@@ -208,11 +216,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0 if outcome.status == "completed" else 1
 
-    with CuaDesktopDriver(config) as driver:
+    with create_desktop_driver(config) as driver:
         if args.command == "doctor":
             health = driver.health_check()
             payload = {
                 "ok": health.ok and config.sessions_dir.is_dir(),
+                "platform": resolve_platform(config.platform_mode),
                 "driver": health.driver_name,
                 "driver_message": health.message,
                 "codex_home": str(config.codex_home),

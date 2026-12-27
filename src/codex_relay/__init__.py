@@ -1,7 +1,7 @@
 """codex-relay: Real-time visible desktop relay orchestrator for Codex."""
 from __future__ import annotations
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from codex_relay.audit import AuditBundle, AuditCheckResult, AuditCheckSpec, collect_audit_bundle
 from codex_relay.config import RelayConfig

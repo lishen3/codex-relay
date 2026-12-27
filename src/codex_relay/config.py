@@ -8,7 +8,17 @@ from pathlib import Path
 
 def default_codex_home() -> Path:
     env = os.environ.get("CODEX_HOME", "").strip()
-    return Path(env).expanduser() if env else (Path.home() / ".codex")
+    if env:
+        return Path(env).expanduser()
+    user_profile = os.environ.get("USERPROFILE", "").strip()
+    if os.name == "nt" and user_profile:
+        return Path(user_profile) / ".codex"
+    return Path.home() / ".codex"
+
+
+def default_platform_mode() -> str:
+    env = os.environ.get("CODEX_RELAY_PLATFORM", "").strip().lower()
+    return env if env in ("auto", "linux", "windows") else "auto"
 
 
 @dataclass
@@ -17,6 +27,7 @@ class RelayConfig:
 
     codex_home: Path = field(default_factory=default_codex_home)
     cua_driver_bin: str = "cua-driver"
+    platform_mode: str = field(default_factory=default_platform_mode)
     app_keywords: tuple[str, ...] = ("ChatGPT", "Codex")
     input_hints: tuple[str, ...] = (
         "和 Codex 一起工作",

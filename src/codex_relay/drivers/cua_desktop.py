@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, Sequence
 
 from codex_relay.config import RelayConfig
 from codex_relay.drivers.base import DriverError, DriverHealth, RelayDriver, WindowTarget
@@ -18,23 +18,50 @@ from codex_relay.drivers.base import DriverError, DriverHealth, RelayDriver, Win
 class _CuaMcpBridge:
     """Minimal JSON-RPC 2.0 stdio client for `cua-driver mcp` (zero external deps)."""
 
-    def __init__(self, binary: str, *, startup_timeout_sec: float = 20.0) -> None:
+    def __init__(
+        self,
+        binary: str,
+        *,
+        startup_timeout_sec: float = 20.0,
+        binary_names: Sequence[str] = (),
+        extra_search_paths: Sequence[Path] = (),
+    ) -> None:
         self.binary = binary
         self.startup_timeout_sec = startup_timeout_sec
+        self.binary_names = tuple(binary_names)
+        self.extra_search_paths = tuple(extra_search_paths)
         self._proc: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
         self._req_id = 0
         self._initialized = False
 
     def _resolve_binary(self) -> str:
-        resolved = shutil.which(self.binary)
-        if resolved:
-            return resolved
-        fallback = Path.home() / ".local" / "bin" / self.binary
-        if fallback.is_file():
-            return str(fallback)
+        # 1. Explicit path passed by user
+        direct = Path(self.binary).expanduser()
+        if direct.is_file():
+            return str(direct)
+
+        # 2. Search PATH using configured binary name and platform variants
+        names: list[str] = [self.binary]
+        for extra in self.binary_names:
+            if extra not in names:
+                names.append(extra)
+        for name in names:
+            resolved = shutil.which(name)
+            if resolved:
+                return resolved
+
+        # 3. Platform-specific fallback locations
+        candidates: list[Path] = list(self.extra_search_paths)
+        default_local = Path.home() / ".local" / "bin" / self.binary
+        if default_local not in candidates:
+            candidates.append(default_local)
+        for path in candidates:
+            if path.is_file():
+                return str(path)
+
         raise DriverError(
-            f"cua-driver binary '{self.binary}' not found on PATH or ~/.local/bin. "
+            f"cua-driver binary '{self.binary}' not found on PATH or platform fallback directories. "
             "Install cua-driver first or pass --cua-bin."
         )
 
@@ -178,6 +205,15 @@ def _parse_windows_from_result(result: dict[str, Any]) -> list[WindowTarget]:
     return windows
 
 
+def _normalize_app_name(app_name: str) -> str:
+    """Normalize process/application name across Linux, Windows (.exe), and macOS (.app)."""
+    norm = app_name.strip().lower()
+    for suffix in (".exe", ".app"):
+        if norm.endswith(suffix):
+            norm = norm[: -len(suffix)]
+    return norm
+
+
 def _select_input_element(
     elements: list[dict[str, Any]],
     input_hints: tuple[str, ...],
@@ -194,13 +230,21 @@ def _select_input_element(
             continue
         role = str(el.get("role") or "").lower()
         label = str(el.get("label") or "").lower()
-        if role not in editable_roles and "entry" not in role and "text" not in role:
+        hint_match = 1 if any(h in label for h in lowered_hints) else 0
+        is_explicit_editable = bool(el.get("editable"))
+        is_document_input = role == "document" and (hint_match == 1 or is_explicit_editable)
+        if (
+            role not in editable_roles
+            and "entry" not in role
+            and "text" not in role
+            and "edit" not in role
+            and not is_document_input
+        ):
             continue
         # Exclude search boxes in sidebars when possible.
         if "search" in label or "搜索" in label:
             continue
-        hint_match = 1 if any(h in label for h in lowered_hints) else 0
-        is_entry = 1 if role in {"entry", "textbox", "text area"} else 0
+        is_entry = 1 if role in {"entry", "edit", "textbox", "text area"} else 0
         # Composer typically sits near the bottom of the window (higher y / later index).
         frame = el.get("frame") or {}
         y_pos = int(frame.get("y", 0)) if isinstance(frame, dict) else 0
@@ -236,6 +280,32 @@ class CuaDesktopDriver(RelayDriver):
     """Drives the native Codex Desktop window visibly via cua-driver."""
 
     name = "cua-desktop"
+    platform_label = "generic"
+    browser_keywords: tuple[str, ...] = (
+        "chrome",
+        "firefox",
+        "chromium",
+        "edge",
+        "msedge",
+        "safari",
+        "brave",
+        "opera",
+        "vivaldi",
+    )
+    composer_query_passes: tuple[tuple[str, int, int], ...] = (
+        (
+            "entry|edit|textbox|text|button|停止|stop|重试|retry|已在另一个应用中打开|open in another",
+            8000,
+            5000,
+        ),
+        (
+            "entry|edit|textbox|document|停止|stop|重试|retry|已在另一个应用中打开|open in another",
+            20000,
+            10000,
+        ),
+    )
+    focus_delay_sec: float = 0.15
+    post_paste_delay_sec: float = 0.20
 
     def __init__(
         self,
@@ -247,7 +317,13 @@ class CuaDesktopDriver(RelayDriver):
         self.config = config or RelayConfig()
         self.session_label = session_label
         self.delivery_mode = delivery_mode
-        self._bridge = _CuaMcpBridge(self.config.cua_driver_bin)
+        self._bridge = self._build_bridge()
+
+    def _build_bridge(self) -> _CuaMcpBridge:
+        return _CuaMcpBridge(self.config.cua_driver_bin)
+
+    def _paste_modifier(self) -> str:
+        return "cmd" if platform.system() == "Darwin" else "ctrl"
 
     def health_check(self) -> DriverHealth:
         try:
@@ -261,15 +337,22 @@ class CuaDesktopDriver(RelayDriver):
                 win = self.find_window()
             except DriverError:
                 win = None
+            details = dict(structured) if isinstance(structured, dict) else {}
+            details.setdefault("platform", self.platform_label)
             return DriverHealth(
                 ok=ok,
                 driver_name=self.name,
                 message=text.splitlines()[0] if text else "cua-driver ready",
                 window=win,
-                details=structured if isinstance(structured, dict) else {},
+                details=details,
             )
         except DriverError as exc:
-            return DriverHealth(ok=False, driver_name=self.name, message=str(exc))
+            return DriverHealth(
+                ok=False,
+                driver_name=self.name,
+                message=str(exc),
+                details={"platform": self.platform_label},
+            )
 
     def find_window(self, *, title_hint: str | None = None) -> WindowTarget:
         res = self._bridge.call_tool(
@@ -282,41 +365,29 @@ class CuaDesktopDriver(RelayDriver):
 
         candidates: list[tuple[tuple[int, int, int], WindowTarget]] = []
         for w in windows:
-            app_low = w.app_name.lower()
+            app_low = _normalize_app_name(w.app_name)
             title_low = w.title.lower()
             # Avoid matching browsers titled "Chrome 版 ChatGPT" when native ChatGPT/Codex app exists.
-            is_browser = any(b in app_low for b in ("chrome", "firefox", "chromium", "edge", "safari", "brave"))
+            is_browser = any(b in app_low for b in self.browser_keywords)
             matches_kw = any(k in app_low or k in title_low for k in keywords)
             if not matches_kw:
                 continue
             hint_score = 1 if (hint_low and (hint_low in title_low or hint_low in app_low)) else 0
             native_score = 0 if is_browser else 1
-            exact_app = 1 if app_low in {"chatgpt", "codex"} else 0
+            exact_app = 1 if app_low in {"chatgpt", "codex", "openai.chatgpt"} else 0
             candidates.append(((hint_score, native_score, exact_app), w))
 
         if not candidates:
             raise DriverError(
-                f"No visible Codex/ChatGPT desktop window found (searched keywords={self.config.app_keywords}). "
-                "Ensure Codex Desktop is open and not minimized."
+                f"No visible Codex/ChatGPT desktop window found (platform={self.platform_label}, "
+                f"searched keywords={self.config.app_keywords}). Ensure Codex Desktop is open and not minimized."
             )
         candidates.sort(key=lambda item: item[0], reverse=True)
         return candidates[0][1]
 
     def _read_composer_elements(self, window: WindowTarget) -> list[dict[str, Any]]:
-        passes = (
-            (
-                "entry|text|button|停止|stop|重试|retry|已在另一个应用中打开|open in another",
-                8000,
-                5000,
-            ),
-            (
-                "entry|停止|stop|重试|retry|已在另一个应用中打开|open in another",
-                20000,
-                10000,
-            ),
-        )
         elements: list[dict[str, Any]] = []
-        for idx, (query, timeout_ms, max_elements) in enumerate(passes):
+        for idx, (query, timeout_ms, max_elements) in enumerate(self.composer_query_passes):
             res = self._bridge.call_tool(
                 "get_window_state",
                 {
@@ -383,7 +454,7 @@ class CuaDesktopDriver(RelayDriver):
             except DriverError:
                 previous_clipboard = None
 
-        paste_mod = "cmd" if platform.system() == "Darwin" else "ctrl"
+        paste_mod = self._paste_modifier()
         try:
             # 1. Place full Unicode / multi-line prompt into clipboard cleanly.
             self._bridge.call_tool("clipboard_write", {"text": clean_prompt, "session": self.session_label})
@@ -393,7 +464,7 @@ class CuaDesktopDriver(RelayDriver):
                 "bring_to_front",
                 {"pid": window.pid, "window_id": window.window_id, "session": self.session_label},
             )
-            time.sleep(0.15)
+            time.sleep(self.focus_delay_sec)
             self._bridge.call_tool(
                 "click",
                 {
@@ -428,7 +499,7 @@ class CuaDesktopDriver(RelayDriver):
                     "session": self.session_label,
                 },
             )
-            time.sleep(0.20)
+            time.sleep(self.post_paste_delay_sec)
             self._bridge.call_tool(
                 "press_key",
                 {

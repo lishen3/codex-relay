@@ -1,6 +1,6 @@
 # codex-relay
 
-[English](README.en.md) | 简体中文
+[English](README.en.md) | 简体中文 · **[Linux 版指南](docs/LINUX.md)** | **[Windows 版指南](docs/WINDOWS.md)**
 
 **Codex 桌面端实时可见接力与自主迭代编排器**：直接接管本机 Codex 桌面端窗口，分步骤发送提示词、实时在屏幕上看到 Codex 思考与执行、通过底层 `~/.codex/sessions/*.jsonl` 事件流精准判停；在每轮方案执行完成后，支持总控 AI（如 Antigravity）**自动采集客观证据包（diff + 测试矩阵）、审查完成度并打分、识别缺口后自主重新制定下一轮改进方案继续接力**，直到达到目标完成度与高质量效果。
 
@@ -38,6 +38,15 @@ flowchart LR
   - `IterationSession` 多轮演进状态机（`relay_iteration_init` / `relay_record_review` / `relay_iteration_status` / `codex-relay iterate`）：内置 **4 重防死循环护栏**（必选检查全绿门控、目标分值门控、最大轮数上限、连续停滞早停），自动生成 Round 1 → Round N 得分与缺口收敛报告；
   - 随仓附带 Antigravity 专属闭环技能 [skills/codex-relay-autoloop/SKILL.md](skills/codex-relay-autoloop/SKILL.md)，装入 `~/.gemini/config/skills/` 后任意新对话自动按闭环协议自主打磨项目。
 - **原子 Checkpoint 断点续跑 + 双形态接入（CLI + 零依赖 stdio MCP Server）**：支持独立挂机运行或接入 Antigravity / Claude Code。
+
+## 平台支持（Linux 版 / Windows 版独立分层）
+
+`codex-relay v0.3.0` 将与操作系统耦合的桌面驱动、安装脚本与配置模板彻底分离，默认按宿主系统自动路由，也支持 `--platform linux|windows` 显式指定：
+
+| 平台版本 | 专属驱动 | 安装与使用文档 | MCP 配置模板 | 示例计划 |
+|---|---|---|---|---|
+| **Linux 版**（X11 / AT-SPI2） | `linux-cua`（[linux_cua.py](src/codex_relay/drivers/linux_cua.py)） | [docs/LINUX.md](docs/LINUX.md) | [examples/mcp_config.linux.json](examples/mcp_config.linux.json) | [examples/sample_plan.yaml](examples/sample_plan.yaml) |
+| **Windows 版**（Windows 10/11 UIA） | `windows-cua`（[windows_cua.py](src/codex_relay/drivers/windows_cua.py)） | [docs/WINDOWS.md](docs/WINDOWS.md) + [scripts/windows/install.ps1](scripts/windows/install.ps1) | [examples/mcp_config.windows.json](examples/mcp_config.windows.json) | [examples/sample_plan.windows.yaml](examples/sample_plan.windows.yaml) |
 
 ## 环境要求
 

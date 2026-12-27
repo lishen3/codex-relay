@@ -10,7 +10,7 @@ from codex_relay import __version__
 from codex_relay.audit import collect_audit_bundle, save_audit_bundle
 from codex_relay.config import RelayConfig
 from codex_relay.drivers.base import RelayDriver
-from codex_relay.drivers.cua_desktop import CuaDesktopDriver
+from codex_relay.drivers.factory import create_desktop_driver, resolve_platform
 from codex_relay.iteration import create_iteration, load_iteration, record_round_review
 from codex_relay.plan import load_plan
 from codex_relay.runner import RelayRunner
@@ -193,7 +193,7 @@ class RelayMcpServer:
     ) -> None:
         self.config = config or RelayConfig()
         self.watcher = RolloutWatcher(self.config.codex_home)
-        self._driver_factory = driver_factory or (lambda: CuaDesktopDriver(self.config))
+        self._driver_factory = driver_factory or (lambda: create_desktop_driver(self.config))
         self._driver: RelayDriver | None = None
 
     def _get_driver(self) -> RelayDriver:
@@ -206,6 +206,7 @@ class RelayMcpServer:
             health = self._get_driver().health_check()
             return {
                 "ok": health.ok,
+                "platform": resolve_platform(self.config.platform_mode),
                 "driver": health.driver_name,
                 "message": health.message,
                 "codex_home": str(self.config.codex_home),

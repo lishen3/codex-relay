@@ -1,0 +1,32 @@
+name: windows-demo-relay
+description: Example multi-step Windows relay plan using cross-platform Python verification commands.
+cwd: C:/workspace/my-project
+max_consecutive_failures: 2
+
+steps:
+  - id: step-01-audit
+    title: Read-only test & codebase audit
+    prompt: |
+      Inspect the repository structure and existing tests without modifying any source files.
+      Report failing tests and key gaps concisely.
+    timeout_sec: 900
+    max_retries: 0
+
+  - id: step-02-implement
+    title: Implement targeted fix and add unit tests
+    prompt: |
+      Implement the agreed fix cleanly and add regression unit tests covering edge cases.
+      Do not relax any existing tests or safety checks.
+    verify_cmd: python -m pytest -q
+    verify_timeout_sec: 180
+    max_retries: 2
+    timeout_sec: 1800
+
+  - id: step-03-final-check
+    title: Final diff check and summary
+    prompt: |
+      Review git diff, verify documentation is up to date, and summarize all changes cleanly.
+    verify_cmd: git diff --check
+    verify_timeout_sec: 60
+    max_retries: 1
+    timeout_sec: 900
