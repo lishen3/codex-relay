@@ -11,7 +11,11 @@ from codex_relay import __version__
 from codex_relay.audit import collect_audit_bundle, save_audit_bundle
 from codex_relay.config import RelayConfig
 from codex_relay.drivers.factory import create_desktop_driver, resolve_platform
-from codex_relay.iteration import load_iteration, run_cli_iteration_loop
+from codex_relay.iteration import (
+    load_iteration,
+    prepare_judge_brief_for_session,
+    run_cli_iteration_loop,
+)
 from codex_relay.mcp_server import RelayMcpServer
 from codex_relay.plan import load_plan
 from codex_relay.runner import RelayRunner
@@ -78,9 +82,25 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Verification command to run (repeatable).",
     )
     p_audit.add_argument("--checkpoint", type=Path, default=None, help="Optional checkpoint JSON to summarize.")
+    p_audit.add_argument(
+        "--artifact",
+        action="append",
+        default=[],
+        help="Attach runtime/visual evidence artifact path (screenshot, FPS log, etc.; repeatable).",
+    )
     p_audit.add_argument("--base-ref", default=None, help="Optional git base ref for diff comparison.")
     p_audit.add_argument("--out-dir", type=Path, default=None, help="Output directory for audit JSON/MD.")
     p_audit.add_argument("--json", action="store_true", dest="as_json")
+
+    p_judge = sub.add_parser(
+        "judge-brief",
+        help="Generate a zero-context prompt package for a fresh ephemeral acceptance judge.",
+    )
+    p_judge.add_argument("session", type=Path, help="Path to iteration session JSON.")
+    p_judge.add_argument("--audit-json", type=Path, default=None)
+    p_judge.add_argument("--audit-md", type=Path, default=None)
+    p_judge.add_argument("--artifact", action="append", default=[])
+    p_judge.add_argument("--json", action="store_true", dest="as_json")
 
     p_iter = sub.add_parser(
         "iterate",
@@ -162,6 +182,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cwd,
             checks=args.check,
             checkpoint_path=args.checkpoint,
+            evidence_artifacts=args.artifact,
             base_ref=args.base_ref,
         )
         out_dir = (
@@ -178,11 +199,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(
                 f"Audit {bundle.audit_id}: required_checks_passed={bundle.all_required_checks_passed}, "
-                f"changed_files={len(bundle.changed_files)}"
+                f"changed_files={len(bundle.changed_files)}, artifacts={len(bundle.evidence_artifacts)}"
             )
             print(f"JSON:     {audit_json}")
             print(f"Markdown: {audit_md}")
         return 0 if bundle.all_required_checks_passed else 1
+
+    if args.command == "judge-brief":
+        payload = prepare_judge_brief_for_session(
+            args.session.expanduser().resolve(),
+            audit_json_path=args.audit_json,
+            audit_md_path=args.audit_md,
+            extra_evidence_paths=args.artifact,
+        )
+        if args.as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(payload["judge_brief"])
+        return 0
 
     if args.command == "iterate" and args.status is not None:
         session = load_iteration(args.status.expanduser().resolve())

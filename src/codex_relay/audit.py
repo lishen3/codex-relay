@@ -38,8 +38,19 @@ class AuditCheckResult:
 
 
 @dataclass
+class EvidenceArtifact:
+    """External runtime/visual artifact (screenshot, FPS log, trace) attached for acceptance judging."""
+
+    path: str
+    kind: str = "artifact"  # "screenshot" | "fps_log" | "video" | "report" | "artifact"
+    description: str = ""
+    exists: bool = True
+    size_bytes: int = 0
+
+
+@dataclass
 class AuditBundle:
-    """Objective workspace + check + checkpoint snapshot used by orchestrator reviewers."""
+    """Objective workspace + check + checkpoint + visual evidence snapshot for reviewers."""
 
     audit_id: str
     cwd: str
@@ -56,6 +67,7 @@ class AuditBundle:
     checks: list[AuditCheckResult] = field(default_factory=list)
     all_required_checks_passed: bool = True
     checkpoint_summary: dict[str, Any] | None = None
+    evidence_artifacts: list[EvidenceArtifact] = field(default_factory=list)
     notes: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -76,6 +88,16 @@ class AuditBundle:
             )
             for c in (data.get("checks") or [])
         ]
+        artifacts = [
+            EvidenceArtifact(
+                path=str(a["path"]),
+                kind=str(a.get("kind", "artifact")),
+                description=str(a.get("description", "")),
+                exists=bool(a.get("exists", True)),
+                size_bytes=int(a.get("size_bytes", 0)),
+            )
+            for a in (data.get("evidence_artifacts") or [])
+        ]
         return cls(
             audit_id=str(data["audit_id"]),
             cwd=str(data["cwd"]),
@@ -92,6 +114,7 @@ class AuditBundle:
             checks=checks,
             all_required_checks_passed=bool(data.get("all_required_checks_passed", True)),
             checkpoint_summary=data.get("checkpoint_summary"),
+            evidence_artifacts=artifacts,
             notes=str(data.get("notes", "")),
         )
 
@@ -193,11 +216,71 @@ def _summarize_checkpoint(checkpoint_path: Path) -> dict[str, Any]:
     }
 
 
+def normalize_evidence_artifacts(
+    raw_artifacts: list[EvidenceArtifact | dict[str, Any] | str] | None,
+) -> list[EvidenceArtifact]:
+    """Normalize and stat external visual/runtime evidence artifacts."""
+    items: list[EvidenceArtifact] = []
+    if not raw_artifacts:
+        return items
+    for raw in raw_artifacts:
+        if isinstance(raw, EvidenceArtifact):
+            p = Path(raw.path).expanduser()
+            exists = p.is_file()
+            size = p.stat().st_size if exists else 0
+            items.append(
+                EvidenceArtifact(
+                    path=str(p.resolve()) if exists else raw.path,
+                    kind=raw.kind,
+                    description=raw.description,
+                    exists=exists,
+                    size_bytes=size,
+                )
+            )
+        elif isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                continue
+            p = Path(text).expanduser()
+            exists = p.is_file()
+            size = p.stat().st_size if exists else 0
+            suffix = p.suffix.lower()
+            kind = "screenshot" if suffix in {".png", ".jpg", ".jpeg", ".webp"} else "artifact"
+            items.append(
+                EvidenceArtifact(
+                    path=str(p.resolve()) if exists else text,
+                    kind=kind,
+                    exists=exists,
+                    size_bytes=size,
+                )
+            )
+        elif isinstance(raw, dict):
+            raw_path = str(raw.get("path") or "").strip()
+            if not raw_path:
+                continue
+            p = Path(raw_path).expanduser()
+            exists = p.is_file()
+            size = p.stat().st_size if exists else 0
+            items.append(
+                EvidenceArtifact(
+                    path=str(p.resolve()) if exists else raw_path,
+                    kind=str(raw.get("kind") or "artifact").strip(),
+                    description=str(raw.get("description") or "").strip(),
+                    exists=exists,
+                    size_bytes=size,
+                )
+            )
+        else:
+            raise ValueError(f"Unsupported evidence artifact type: {type(raw).__name__}")
+    return items
+
+
 def collect_audit_bundle(
     cwd: str | Path,
     *,
     checks: list[AuditCheckSpec | dict[str, Any] | str] | None = None,
     checkpoint_path: str | Path | None = None,
+    evidence_artifacts: list[EvidenceArtifact | dict[str, Any] | str] | None = None,
     base_ref: str | None = None,
     max_diff_chars: int = 16000,
     notes: str = "",
@@ -279,6 +362,9 @@ def collect_audit_bundle(
         if cp.is_file():
             bundle.checkpoint_summary = _summarize_checkpoint(cp)
 
+    # 4. Attach optional visual/runtime evidence artifacts
+    bundle.evidence_artifacts = normalize_evidence_artifacts(evidence_artifacts)
+
     return bundle
 
 
@@ -325,6 +411,14 @@ def render_audit_markdown(bundle: AuditBundle) -> str:
                 lines.extend([f"### Failure Excerpt: `{c.name}`", "", "```", c.output_excerpt, "```", ""])
     else:
         lines.extend(["_(No local checks configured.)_", ""])
+
+    if bundle.evidence_artifacts:
+        lines.extend(["## Attached Evidence Artifacts", ""])
+        for art in bundle.evidence_artifacts:
+            status_tag = f"{art.size_bytes} B" if art.exists else "MISSING"
+            desc = f" — {art.description}" if art.description else ""
+            lines.append(f"- **[{art.kind}]** `{art.path}` ({status_tag}){desc}")
+        lines.append("")
 
     if bundle.is_git_repo:
         lines.extend(["## Git Changes", ""])

@@ -33,10 +33,12 @@ flowchart LR
 - **实时可见接管，零刷新、零写锁冲突**：通过 [`cua-driver`](https://cua.ai/docs/cua-driver) 识别 Codex 桌面端窗口与无障碍树输入框（支持长对话自动扩超时重试），采用剪贴板无损粘贴，全程在 Codex 桌面端实时可见。
 - **底层事件流精准判停（Dual-Signal Detection）**：发送前拍摄 `RolloutBaseline` 快照（含全量已知会话字节偏移，切回旧会话亦零历史误判），发送后监听 `task_started` / `task_complete` / `turn_aborted` 并辅以界面“停止生成”按钮双校验。
 - **单步验收 + 自动返工闭环**：每一步可配置本地 `verify_cmd`，失败自动截取报错回传给 Codex 修复。
-- **v0.2.0 自主完成度审查与迭代再规划闭环（Plan → Execute → Audit → Re-Plan）**：
-  - `AuditBundle` 客观取证引擎（`codex-relay audit` / `relay_audit_run`）：自动汇总 `git status/diff --stat/diff --check`、自定义检查矩阵与 Checkpoint 统计，防止总控 AI 轻信口头汇报；
-  - `IterationSession` 多轮演进状态机（`relay_iteration_init` / `relay_record_review` / `relay_iteration_status` / `codex-relay iterate`）：内置 **4 重防死循环护栏**（必选检查全绿门控、目标分值门控、最大轮数上限、连续停滞早停），自动生成 Round 1 → Round N 得分与缺口收敛报告；
-  - 随仓附带 Antigravity 专属闭环技能 [skills/codex-relay-autoloop/SKILL.md](skills/codex-relay-autoloop/SKILL.md)，装入 `~/.gemini/config/skills/` 后任意新对话自动按闭环协议自主打磨项目。
+- **v0.4.0 三权分立终验收与一次性独立裁判（Athlete / Coach / Fresh Ephemeral Judge）**：
+  - `AcceptanceCriterion` 用户视角验收清单（支持 UI 排版/文字溢出/换行/帧率流畅度/功能/稳定性分类与 `must_pass` 一票否决）；
+  - `AuditBundle` 视觉/性能附件挂载（`evidence_artifacts` 支持挂载 UI 截图、帧率日志、仿真报告并自动校验存在性）；
+  - `relay_prepare_judge_brief` 零偏见裁判包生成器：自动剥离开发过程与自夸汇报，只把固定用户视角标准、客观证据和上轮未过项（防审美震荡）交给**全新无上下文独立裁判 Subagent**，先盲查挑刺再逐条判 Pass/Fail，结论落地后**立即销毁该裁判**，下轮重开全新裁判；
+  - `IterationSession` 升级至 **6 重强护栏**（必选检查全绿、分数达标、最大轮数、连续停滞早停、必过用户体验项与 `critical` 盲查缺陷一票否决、一次性裁判 `judge_session_id` 防复用校验）。
+  - 随仓附带 Antigravity 专属闭环技能 [skills/codex-relay-autoloop/SKILL.md](skills/codex-relay-autoloop/SKILL.md)，装入 `~/.gemini/config/skills/` 后任意新对话自动按三权分立闭环运转。
 - **原子 Checkpoint 断点续跑 + 双形态接入（CLI + 零依赖 stdio MCP Server）**：支持独立挂机运行或接入 Antigravity / Claude Code。
 
 ## 平台支持（Linux 版 / Windows 版独立分层）
@@ -113,32 +115,34 @@ codex-relay run examples/sample_plan.yaml --resume .codex-relay/relay_YYYYMMDDTH
 }
 ```
 
-暴露工具（共 9 个）：
+暴露工具（共 10 个）：
 - **基础实时接力**：
-  - `relay_doctor`：检查桌面驱动与 Codex 窗口状态
+  - `relay_doctor`：检查桌面驱动（`linux-cua` / `windows-cua`）与 Codex 窗口状态
   - `relay_list_sessions`：列出本地 Codex 会话
   - `relay_send_and_wait`：实时向桌面端发送一条提示词并等待 `task_complete`
   - `relay_run_plan`：按 YAML/JSON 计划执行多阶段接力与验收
   - `relay_status`：查询 Checkpoint 运行状态
-- **v0.2.0 自主完成度审查与多轮再规划闭环**：
-  - `relay_iteration_init`：初始化多轮迭代目标会话（设定验收标准、`target_score`、`max_rounds` 与停滞护栏）
-  - `relay_audit_run`：自动采集本轮客观证据包（git diff + 本地检查矩阵 + Checkpoint 摘要）
-  - `relay_record_review`：记录总控的完成度评分、缺口清单与裁决（`accept / replan / escalate`），自动执行防死循环护栏并返回是否继续再规划下一轮
-  - `relay_iteration_status`：查询多轮迭代的演进曲线与历史审查记录
+- **v0.4.0 三权分立终验收与多轮再规划闭环**：
+  - `relay_iteration_init`：初始化多轮迭代会话（设定结构化用户视角验收清单、`require_fresh_judge`、`target_score`、`max_rounds` 与停滞护栏）
+  - `relay_audit_run`：采集客观证据包（git diff + 检查矩阵 + Checkpoint + UI 截图/性能附件）
+  - `relay_prepare_judge_brief`：生成剥离开发偏见的全新一次性裁判任务包（先盲查问题 → 再逐条判 Pass/Fail → 核验上轮未过项防震荡）
+  - `relay_record_review`：记录独立裁判的盲查缺陷、逐条裁决与分值，执行 6 重强护栏并返回是否继续再规划下一轮
+  - `relay_iteration_status`：查询多轮演进曲线与每轮独立裁判记录
 
 ### 直接复制就能用的 4 种调用话术
 
 在接入 `codex-relay` MCP 后，先打开你的 **Codex 桌面端**并切换到目标项目会话窗口（不要最小化），然后在 Antigravity / Claude Code 等总控 AI 的任意新对话里直接复制以下话术即可：
 
-#### 1. 高完成度自主迭代闭环（执行 → 自主审查打分 → 再定方案 → 再接力，最推荐！）
+#### 1. 三权分立高完成度闭环（盲查摸底 + 实时执行 + 独立一次性裁判终验收，最推荐！）
 
 ```text
 请帮我推进 <项目路径> 的 <核心目标>，最终要达到高质量可交付效果。
-请使用 codex-relay 的多轮自主审查闭环：
-1. 先用 relay_iteration_init 设定验收标准、目标分值 88 分和最多 4 轮迭代上限；
+请严格使用 codex-relay 的三权分立闭环（运动员 Codex + 教练反重力 + 一次性独立裁判）：
+1. 先盲查现状问题，并制定明确的用户视角验收标准（含功能、UI 排版/文字溢出/换行、操作流畅度/性能等必过项），调用 relay_iteration_init 开启 require_fresh_judge=true、目标分值 88 分和最多 4 轮上限；
 2. 制定第 1 轮方案（等我确认后），通过 relay_run_plan / relay_send_and_wait 实时驱动我屏幕上的 Codex 桌面端执行；
-3. 每轮结束后，必须调用 relay_audit_run 抓取真实 git diff 与本地测试结果，由你亲自逐项审查完成度并调用 relay_record_review 打分；
-4. 如果还没达标且未触发停滞/轮次护栏，请你直接针对发现的缺口自主制定下一轮改进方案并继续实时发给 Codex 执行，循环打磨直到真正达标后给我汇总多轮演进报告。
+3. 每轮结束后，调用 relay_audit_run 抓取真实 git diff、测试结果与必要的 UI 截图/性能附件，再用 relay_prepare_judge_brief 生成零偏见裁判包；
+4. 召唤一个全新、无开发上下文的只读独立裁判 Subagent 先盲查挑刺再逐条判 Pass/Fail；拿到结论后立即销毁该裁判，并调用 relay_record_review 落盘；
+5. 若存在未通过的必过项或未达标（且未触发护栏），由你针对裁判缺陷自主制定下一轮改进方案推给 Codex 修改，下轮验收重新召唤全新裁判，循环直到终验收通过并输出多轮演进报告。
 ```
 
 > 提示：将仓库中的 `skills/codex-relay-autoloop/SKILL.md` 复制到 `~/.gemini/config/skills/codex-relay-autoloop/SKILL.md` 后，Antigravity 会自动内置上述闭环规范。过夜无人值守时可在开头加上 `/goal`。

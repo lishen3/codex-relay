@@ -33,11 +33,12 @@ flowchart LR
 - **Visible real-time dispatch with zero writer-lock conflicts**: Locates the Codex Desktop window and composer input via [`cua-driver`](https://cua.ai/docs/cua-driver) accessibility trees (with adaptive long-chat retry) and pastes Unicode/multi-line prompts cleanly.
 - **Dual-signal completion detection**: Snapshots `RolloutBaseline` across all known rollout file sizes before sending (zero stale replay when resuming older threads), then resolves on `event_msg:task_complete` / `turn_aborted`.
 - **Per-step verification & rework**: Run any `verify_cmd` after each step with bounded auto-rework retries.
-- **v0.2.0 Autonomous Review & Re-Plan Loop (`Plan -> Execute -> Audit -> Re-Plan`)**:
-  - **Objective Audit Engine** (`codex-relay audit` / `relay_audit_run`): captures `git status`, `diff --stat`, `diff --check`, diff excerpt, local check matrix, and checkpoint summary into atomic JSON + Markdown bundles.
-  - **Anti-Loop Iteration State Machine** (`relay_iteration_init` / `relay_record_review` / `relay_iteration_status` / `codex-relay iterate`): enforces 4 guardrails (required checks must pass, `score >= target_score`, `max_rounds` cap, and consecutive stagnation early-stop) and renders Round 1 -> Round N score & gap evolution reports.
-  - **Bundled Antigravity Skill**: install [skills/codex-relay-autoloop/SKILL.md](skills/codex-relay-autoloop/SKILL.md) into `~/.gemini/config/skills/codex-relay-autoloop/SKILL.md` so any new Antigravity session automatically runs the closed-loop review-and-replan protocol.
-- **CLI + Zero-dependency stdio MCP Server** (9 tools total).
+- **v0.4.0 Three-Branch Final Acceptance & Fresh Ephemeral Judge (`Athlete / Coach / Judge`)**:
+  - **User-Perspective Acceptance Criteria** (`acceptance.py`): structured criteria across `ui/ux/performance/functionality/reliability/docs` with `must_pass` veto semantics.
+  - **Objective Audit + Visual Artifacts** (`codex-relay audit` / `relay_audit_run`): captures `git diff`, local checks, checkpoint summary, plus attached screenshots/FPS logs (`evidence_artifacts`).
+  - **Zero-Bias Fresh Ephemeral Judge** (`relay_prepare_judge_brief` / `codex-relay judge-brief`): strips developer logs and self-reports, runs Phase A blind discovery + Phase B rubric judging + Phase C prior failed-item check (preventing aesthetic oscillation), and enforces non-reuse of `judge_session_id` across rounds (6 guardrails total).
+  - **Bundled Antigravity Skill**: install [skills/codex-relay-autoloop/SKILL.md](skills/codex-relay-autoloop/SKILL.md) into `~/.gemini/config/skills/codex-relay-autoloop/SKILL.md` so Antigravity automatically spawns and destroys a fresh independent judge subagent for every acceptance round.
+- **CLI + Zero-dependency stdio MCP Server** (10 tools total).
 
 ## Platform Editions (Dedicated Linux & Windows Drivers)
 

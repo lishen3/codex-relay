@@ -8,6 +8,15 @@ from pathlib import Path
 import subprocess
 from typing import Any
 
+from codex_relay.acceptance import (
+    AcceptanceCriterion,
+    BlindIssue,
+    CriterionJudgment,
+    build_fresh_judge_brief,
+    normalize_acceptance_criteria,
+    normalize_blind_issues,
+    normalize_criterion_judgments,
+)
 from codex_relay.audit import AuditCheckSpec, collect_audit_bundle, save_audit_bundle
 from codex_relay.plan import load_plan
 from codex_relay.runner import RelayRunner
@@ -15,11 +24,12 @@ from codex_relay.state import utc_now_iso
 
 
 VALID_VERDICTS = ("accept", "replan", "escalate")
+VALID_JUDGE_MODES = ("fresh_ephemeral", "orchestrator", "external_cmd")
 
 
 @dataclass
 class ReviewDecision:
-    """Structured quality/completion assessment produced by an orchestrator reviewer."""
+    """Structured quality/completion assessment produced by an acceptance judge or reviewer."""
 
     score: float  # 0..100
     verdict: str  # "accept" | "replan" | "escalate"
@@ -27,6 +37,10 @@ class ReviewDecision:
     met_criteria: list[str] = field(default_factory=list)
     gaps: list[str] = field(default_factory=list)
     next_plan_rationale: str = ""
+    judge_mode: str = "orchestrator"  # "fresh_ephemeral" | "orchestrator" | "external_cmd"
+    judge_session_id: str | None = None
+    blind_issues: list[BlindIssue] = field(default_factory=list)
+    criterion_judgments: list[CriterionJudgment] = field(default_factory=list)
     requested_verdict: str | None = None
     guardrail_override: str | None = None
     reviewed_at: str = field(default_factory=utc_now_iso)
@@ -49,12 +63,14 @@ class RoundRecord:
 
 @dataclass
 class IterationSession:
-    """Persistent multi-round goal session with anti-loop and stagnation guardrails."""
+    """Persistent multi-round goal session with 6-layer acceptance & anti-loop guardrails."""
 
     iteration_id: str
     goal: str
     cwd: str
     acceptance_criteria: list[str] = field(default_factory=list)
+    structured_criteria: list[AcceptanceCriterion] = field(default_factory=list)
+    require_fresh_judge: bool = False
     target_score: float = 85.0
     max_rounds: int = 4
     min_score_delta: float = 3.0
@@ -82,6 +98,10 @@ class IterationSession:
                     met_criteria=[str(x) for x in (raw_rev.get("met_criteria") or [])],
                     gaps=[str(x) for x in (raw_rev.get("gaps") or [])],
                     next_plan_rationale=str(raw_rev.get("next_plan_rationale", "")),
+                    judge_mode=str(raw_rev.get("judge_mode", "orchestrator")),
+                    judge_session_id=raw_rev.get("judge_session_id"),
+                    blind_issues=normalize_blind_issues(raw_rev.get("blind_issues")),
+                    criterion_judgments=normalize_criterion_judgments(raw_rev.get("criterion_judgments")),
                     requested_verdict=raw_rev.get("requested_verdict"),
                     guardrail_override=raw_rev.get("guardrail_override"),
                     reviewed_at=str(raw_rev.get("reviewed_at") or utc_now_iso()),
@@ -102,11 +122,20 @@ class IterationSession:
                     recorded_at=str(raw_r.get("recorded_at") or utc_now_iso()),
                 )
             )
+        raw_struct = data.get("structured_criteria")
+        raw_plain = [str(x) for x in (data.get("acceptance_criteria") or [])]
+        structured = (
+            normalize_acceptance_criteria(raw_struct)
+            if raw_struct
+            else normalize_acceptance_criteria(raw_plain)
+        )
         return cls(
             iteration_id=str(data["iteration_id"]),
             goal=str(data["goal"]),
             cwd=str(data["cwd"]),
-            acceptance_criteria=[str(x) for x in (data.get("acceptance_criteria") or [])],
+            acceptance_criteria=raw_plain or [c.description for c in structured],
+            structured_criteria=structured,
+            require_fresh_judge=bool(data.get("require_fresh_judge", False)),
             target_score=float(data.get("target_score", 85.0)),
             max_rounds=int(data.get("max_rounds", 4)),
             min_score_delta=float(data.get("min_score_delta", 3.0)),
@@ -131,7 +160,8 @@ def create_iteration(
     goal: str,
     cwd: str | Path,
     state_dir: Path,
-    acceptance_criteria: list[str] | None = None,
+    acceptance_criteria: list[AcceptanceCriterion | dict[str, Any] | str] | None = None,
+    require_fresh_judge: bool = False,
     target_score: float = 85.0,
     max_rounds: int = 4,
     min_score_delta: float = 3.0,
@@ -150,12 +180,15 @@ def create_iteration(
         raise ValueError("Iteration 'stagnation_limit' must be >= 0.")
 
     work_dir = Path(cwd).expanduser().resolve()
+    structured = normalize_acceptance_criteria(acceptance_criteria)
     iter_id = datetime.now(timezone.utc).strftime("iter_%Y%m%dT%H%M%S_%fZ")
     session = IterationSession(
         iteration_id=iter_id,
         goal=clean_goal,
         cwd=str(work_dir),
-        acceptance_criteria=[str(c).strip() for c in (acceptance_criteria or []) if str(c).strip()],
+        acceptance_criteria=[c.description for c in structured],
+        structured_criteria=structured,
+        require_fresh_judge=bool(require_fresh_judge),
         target_score=float(target_score),
         max_rounds=int(max_rounds),
         min_score_delta=float(min_score_delta),
@@ -196,6 +229,64 @@ def _is_stagnating(scores: list[float], min_score_delta: float, stagnation_limit
     return all(delta < min_score_delta for delta in deltas)
 
 
+def prepare_judge_brief_for_session(
+    session_path: Path,
+    *,
+    audit_json_path: str | Path | None = None,
+    audit_md_path: str | Path | None = None,
+    extra_evidence_paths: list[str] | None = None,
+    save_brief: bool = True,
+) -> dict[str, Any]:
+    """Generate a sanitized, zero-bias prompt package for a fresh ephemeral acceptance judge."""
+    session = load_iteration(session_path)
+    next_round = len(session.rounds) + 1
+
+    # Extract only failed items / gaps from the immediately preceding round to prevent oscillation.
+    prior_failed: list[str] = []
+    if session.rounds and session.rounds[-1].review is not None:
+        prev_rev = session.rounds[-1].review
+        for j in prev_rev.criterion_judgments:
+            if j.status in ("fail", "blocked"):
+                detail = j.issue or j.evidence or "previously failed"
+                prior_failed.append(f"[{j.criterion_id}] ({j.status}) {detail}")
+        for g in prev_rev.gaps:
+            if not any(g in existing for existing in prior_failed):
+                prior_failed.append(g)
+
+    brief = build_fresh_judge_brief(
+        goal=session.goal,
+        cwd=session.cwd,
+        round_num=next_round,
+        criteria=session.structured_criteria,
+        audit_json_path=audit_json_path,
+        audit_md_path=audit_md_path,
+        prior_failed_items=prior_failed,
+        extra_evidence_paths=extra_evidence_paths,
+    )
+    brief_path: Path | None = None
+    if save_brief:
+        brief_dir = session_path.parent / session.iteration_id / f"round_{next_round:02d}"
+        brief_dir.mkdir(parents=True, exist_ok=True)
+        brief_path = brief_dir / "judge_brief.md"
+        brief_path.write_text(brief, encoding="utf-8")
+
+    used_judge_ids = [
+        r.review.judge_session_id
+        for r in session.rounds
+        if r.review is not None and r.review.judge_session_id
+    ]
+    return {
+        "iteration_id": session.iteration_id,
+        "round_num": next_round,
+        "require_fresh_judge": session.require_fresh_judge,
+        "criteria_count": len(session.structured_criteria),
+        "prior_failed_count": len(prior_failed),
+        "previous_judge_session_ids": used_judge_ids,
+        "brief_path": str(brief_path) if brief_path else None,
+        "judge_brief": brief,
+    }
+
+
 def record_round_review(
     session_path: Path,
     *,
@@ -205,6 +296,10 @@ def record_round_review(
     met_criteria: list[str] | None = None,
     gaps: list[str] | None = None,
     next_plan_rationale: str = "",
+    judge_mode: str = "orchestrator",
+    judge_session_id: str | None = None,
+    blind_issues: list[BlindIssue | dict[str, Any] | str] | None = None,
+    criterion_judgments: list[CriterionJudgment | dict[str, Any]] | None = None,
     plan_path: str | None = None,
     checkpoint_path: str | None = None,
     audit_json_path: str | None = None,
@@ -213,12 +308,15 @@ def record_round_review(
     changed_files_count: int | None = None,
     thread_id: str | None = None,
 ) -> dict[str, Any]:
-    """Record a reviewer's score/verdict for the completed round and enforce anti-loop guardrails."""
+    """Record a judge/reviewer's score & verdict for the completed round and enforce 6 guardrails."""
     if not (0.0 <= float(score) <= 100.0):
         raise ValueError("Review 'score' must be between 0 and 100.")
     requested = verdict.strip().lower()
     if requested not in VALID_VERDICTS:
         raise ValueError(f"Invalid verdict '{verdict}'; expected one of {VALID_VERDICTS}.")
+    norm_judge_mode = judge_mode.strip().lower()
+    if norm_judge_mode not in VALID_JUDGE_MODES:
+        raise ValueError(f"Invalid judge_mode '{judge_mode}'; expected one of {VALID_JUDGE_MODES}.")
 
     session = load_iteration(session_path)
     if thread_id:
@@ -236,42 +334,91 @@ def record_round_review(
             if changed_files_count is None:
                 changed_count = len(audit_data.get("changed_files") or [])
 
+    norm_blind = normalize_blind_issues(blind_issues)
+    norm_judgments = normalize_criterion_judgments(criterion_judgments)
+
+    # Check prior judge IDs to enforce ephemeral one-shot judge uniqueness.
+    prior_judge_ids = {
+        r.review.judge_session_id
+        for r in session.rounds
+        if r.review is not None and r.review.judge_session_id
+    }
+    clean_judge_id = judge_session_id.strip() if isinstance(judge_session_id, str) and judge_session_id.strip() else None
+
+    # Compute veto conditions from structured criteria and blind issues.
+    must_pass_ids = {c.id for c in session.structured_criteria if c.must_pass}
+    failed_must_pass = [
+        f"{j.criterion_id}({j.status})"
+        for j in norm_judgments
+        if j.status in ("fail", "blocked") and (not must_pass_ids or j.criterion_id in must_pass_ids)
+    ]
+    critical_blind = [b.description for b in norm_blind if b.severity == "critical"]
+
     round_num = len(session.rounds) + 1
     effective = requested
-    override: str | None = None
+    override_reasons: list[str] = []
 
-    # Guardrail 1 & 2: Refuse premature "accept" if required checks failed or score < target_score.
-    if effective == "accept" and not checks_ok:
-        effective = "replan"
-        override = "required_checks_failed"
-    elif effective == "accept" and float(score) < session.target_score:
-        effective = "replan"
-        override = f"score_below_target ({score:.1f} < {session.target_score:.1f})"
+    if effective == "accept":
+        # Guardrail 1: Required local checks must pass.
+        if not checks_ok:
+            override_reasons.append("required_checks_failed")
+        # Guardrail 2: Score must meet target_score.
+        if float(score) < session.target_score:
+            override_reasons.append(f"score_below_target ({score:.1f} < {session.target_score:.1f})")
+        # Guardrail 5: Any must_pass user-perspective criterion fail/blocked or critical blind issue vetoes accept.
+        if failed_must_pass:
+            override_reasons.append(f"must_pass_criteria_failed ({', '.join(failed_must_pass)})")
+        if critical_blind:
+            override_reasons.append(f"critical_blind_issues ({len(critical_blind)})")
+        # Guardrail 6: Fresh ephemeral judge requirement & non-reuse check.
+        if session.require_fresh_judge:
+            if norm_judge_mode != "fresh_ephemeral":
+                override_reasons.append(f"fresh_judge_required (got judge_mode={norm_judge_mode})")
+            elif not clean_judge_id:
+                override_reasons.append("fresh_judge_session_id_missing")
+            elif clean_judge_id in prior_judge_ids:
+                override_reasons.append(f"reused_judge_session_id ({clean_judge_id})")
+        if override_reasons:
+            effective = "replan"
 
     # Guardrail 3 & 4: Anti-loop checks when continuing ("replan").
     scores_so_far = [r.review.score for r in session.rounds if r.review is not None] + [float(score)]
     if effective == "replan":
         if round_num >= session.max_rounds:
             effective = "escalate"
-            override = (
-                f"{override}; max_rounds_reached ({round_num}/{session.max_rounds})"
-                if override
-                else f"max_rounds_reached ({round_num}/{session.max_rounds})"
-            )
+            override_reasons.append(f"max_rounds_reached ({round_num}/{session.max_rounds})")
         elif _is_stagnating(scores_so_far, session.min_score_delta, session.stagnation_limit):
             effective = "escalate"
-            stag_note = (
+            override_reasons.append(
                 f"stagnation_detected (last {session.stagnation_limit} deltas < {session.min_score_delta})"
             )
-            override = f"{override}; {stag_note}" if override else stag_note
+
+    override = "; ".join(override_reasons) if override_reasons else None
+
+    # Merge explicit gaps with failed judgments / critical blind issues so nothing slips through.
+    merged_gaps = [str(x).strip() for x in (gaps or []) if str(x).strip()]
+    for j in norm_judgments:
+        if j.status in ("fail", "blocked"):
+            tag = f"[{j.criterion_id}] {j.issue or j.evidence or j.status}".strip()
+            if tag not in merged_gaps:
+                merged_gaps.append(tag)
+    for b in norm_blind:
+        if b.severity == "critical":
+            tag = f"[blind:critical:{b.area}] {b.description}"
+            if tag not in merged_gaps:
+                merged_gaps.append(tag)
 
     decision = ReviewDecision(
         score=float(score),
         verdict=effective,
         summary=summary.strip(),
         met_criteria=[str(x).strip() for x in (met_criteria or []) if str(x).strip()],
-        gaps=[str(x).strip() for x in (gaps or []) if str(x).strip()],
+        gaps=merged_gaps,
         next_plan_rationale=next_plan_rationale.strip(),
+        judge_mode=norm_judge_mode,
+        judge_session_id=clean_judge_id,
+        blind_issues=norm_blind,
+        criterion_judgments=norm_judgments,
         requested_verdict=requested if requested != effective else None,
         guardrail_override=override,
     )
@@ -312,11 +459,15 @@ def record_round_review(
         "target_score": session.target_score,
         "effective_verdict": effective,
         "requested_verdict": requested,
+        "judge_mode": norm_judge_mode,
+        "judge_session_id": clean_judge_id,
         "guardrail_override": override,
         "should_continue": should_continue,
         "recommended_action": recommended_action,
         "remaining_rounds": max(0, session.max_rounds - round_num),
         "score_history": scores_so_far,
+        "blind_issues_count": len(norm_blind),
+        "failed_must_pass_criteria": failed_must_pass,
         "open_gaps": decision.gaps,
         "session_path": str(session_path),
         "report_path": str(report_path),
@@ -377,9 +528,20 @@ def render_iteration_report(session: IterationSession) -> str:
         if r.audit_md_path:
             lines.append(f"- Audit Sheet: `{r.audit_md_path}`")
         if rev:
-            lines.append(f"- Score: **{rev.score:.1f}/100** (`{rev.verdict}`)")
+            judge_tag = f"judge=`{rev.judge_mode}`" + (f" (`{rev.judge_session_id}`)" if rev.judge_session_id else "")
+            lines.append(f"- Score: **{rev.score:.1f}/100** (`{rev.verdict}` | {judge_tag})")
             if rev.summary:
                 lines.append(f"- Review Summary: {rev.summary}")
+            if rev.blind_issues:
+                lines.append(f"- Blind Discovery Issues ({len(rev.blind_issues)}):")
+                for b in rev.blind_issues:
+                    loc = f" @ `{b.location}`" if b.location else ""
+                    lines.append(f"  - [{b.severity}/{b.area}] {b.description}{loc}")
+            if rev.criterion_judgments:
+                lines.append("- User-Perspective Criterion Judgments:")
+                for j in rev.criterion_judgments:
+                    detail = j.issue or j.evidence
+                    lines.append(f"  - `{j.criterion_id}`: **{j.status.upper()}**" + (f" — {detail}" if detail else ""))
             if rev.gaps:
                 lines.append("- Identified Gaps:")
                 for g in rev.gaps:

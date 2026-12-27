@@ -11,7 +11,12 @@ from codex_relay.audit import collect_audit_bundle, save_audit_bundle
 from codex_relay.config import RelayConfig
 from codex_relay.drivers.base import RelayDriver
 from codex_relay.drivers.factory import create_desktop_driver, resolve_platform
-from codex_relay.iteration import create_iteration, load_iteration, record_round_review
+from codex_relay.iteration import (
+    create_iteration,
+    load_iteration,
+    prepare_judge_brief_for_session,
+    record_round_review,
+)
 from codex_relay.plan import load_plan
 from codex_relay.runner import RelayRunner
 from codex_relay.state import load_checkpoint
@@ -80,14 +85,38 @@ TOOLS: list[dict[str, Any]] = [
         "name": "relay_iteration_init",
         "description": (
             "Initialize a persistent multi-round autonomous review & re-plan session with "
-            "target_score, max_rounds, and stagnation guardrails."
+            "user-perspective acceptance criteria, fresh ephemeral judge enforcement, target_score, "
+            "max_rounds, and stagnation guardrails."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "goal": {"type": "string", "minLength": 1},
                 "cwd": {"type": "string", "minLength": 1},
-                "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+                "acceptance_criteria": {
+                    "type": "array",
+                    "items": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "id": {"type": "string"},
+                                    "category": {
+                                        "type": "string",
+                                        "enum": ["ui", "ux", "performance", "functionality", "reliability", "docs"],
+                                    },
+                                    "description": {"type": "string", "minLength": 1},
+                                    "verification_hint": {"type": "string"},
+                                    "must_pass": {"type": "boolean", "default": True},
+                                },
+                                "required": ["description"],
+                                "additionalProperties": False,
+                            },
+                        ]
+                    },
+                },
+                "require_fresh_judge": {"type": "boolean", "default": True},
                 "target_score": {"type": "number", "minimum": 0, "maximum": 100, "default": 85},
                 "max_rounds": {"type": "integer", "minimum": 1, "maximum": 20, "default": 4},
                 "min_score_delta": {"type": "number", "minimum": 0, "default": 3},
@@ -103,7 +132,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "relay_audit_run",
         "description": (
             "Collect an objective post-round audit bundle (git status/diff, local verification "
-            "checks, and optional checkpoint summary) and persist JSON + Markdown review sheets."
+            "checks, optional checkpoint summary, and visual/runtime evidence artifacts) and "
+            "persist JSON + Markdown review sheets."
         ),
         "inputSchema": {
             "type": "object",
@@ -130,6 +160,24 @@ TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "checkpoint_path": {"type": "string"},
+                "evidence_artifacts": {
+                    "type": "array",
+                    "items": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "path": {"type": "string", "minLength": 1},
+                                    "kind": {"type": "string"},
+                                    "description": {"type": "string"},
+                                },
+                                "required": ["path"],
+                                "additionalProperties": False,
+                            },
+                        ]
+                    },
+                },
                 "base_ref": {"type": "string"},
                 "max_diff_chars": {"type": "integer", "minimum": 0, "default": 16000},
                 "output_dir": {"type": "string"},
@@ -141,11 +189,31 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "relay_prepare_judge_brief",
+        "description": (
+            "Generate a zero-development-history prompt package for a fresh, ephemeral, "
+            "independent acceptance judge (Phase A blind problem discovery + Phase B user-perspective "
+            "rubric + Phase C prior failed-item regression check)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_path": {"type": "string", "minLength": 1},
+                "audit_json_path": {"type": "string"},
+                "audit_md_path": {"type": "string"},
+                "extra_evidence_paths": {"type": "array", "items": {"type": "string"}},
+                "save_brief": {"type": "boolean", "default": True},
+            },
+            "required": ["session_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "relay_record_review",
         "description": (
-            "Record an orchestrator's completion score (0-100), identified gaps, and verdict "
-            "(accept/replan/escalate) for a completed round; enforces anti-loop & check guardrails "
-            "and returns whether to re-plan and run the next round."
+            "Record a fresh judge's or orchestrator's completion score (0-100), blind issues, "
+            "per-criterion judgments, gaps, and verdict (accept/replan/escalate); enforces 6 "
+            "acceptance & anti-loop guardrails (including ephemeral judge uniqueness)."
         ),
         "inputSchema": {
             "type": "object",
@@ -154,6 +222,45 @@ TOOLS: list[dict[str, Any]] = [
                 "score": {"type": "number", "minimum": 0, "maximum": 100},
                 "verdict": {"type": "string", "enum": ["accept", "replan", "escalate"]},
                 "summary": {"type": "string"},
+                "judge_mode": {
+                    "type": "string",
+                    "enum": ["fresh_ephemeral", "orchestrator", "external_cmd"],
+                    "default": "orchestrator",
+                },
+                "judge_session_id": {"type": "string"},
+                "blind_issues": {
+                    "type": "array",
+                    "items": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "severity": {"type": "string", "enum": ["critical", "major", "minor"]},
+                                    "area": {"type": "string"},
+                                    "description": {"type": "string", "minLength": 1},
+                                    "location": {"type": "string"},
+                                },
+                                "required": ["description"],
+                                "additionalProperties": False,
+                            },
+                        ]
+                    },
+                },
+                "criterion_judgments": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "criterion_id": {"type": "string", "minLength": 1},
+                            "status": {"type": "string", "enum": ["pass", "fail", "blocked"]},
+                            "evidence": {"type": "string"},
+                            "issue": {"type": "string"},
+                        },
+                        "required": ["criterion_id", "status"],
+                        "additionalProperties": False,
+                    },
+                },
                 "met_criteria": {"type": "array", "items": {"type": "string"}},
                 "gaps": {"type": "array", "items": {"type": "string"}},
                 "next_plan_rationale": {"type": "string"},
@@ -297,6 +404,7 @@ class RelayMcpServer:
                 cwd=cwd,
                 state_dir=state_dir,
                 acceptance_criteria=args.get("acceptance_criteria"),
+                require_fresh_judge=bool(args.get("require_fresh_judge", True)),
                 target_score=float(args.get("target_score", 85.0)),
                 max_rounds=int(args.get("max_rounds", 4)),
                 min_score_delta=float(args.get("min_score_delta", 3.0)),
@@ -308,6 +416,8 @@ class RelayMcpServer:
                 "status": session.status,
                 "goal": session.goal,
                 "cwd": session.cwd,
+                "require_fresh_judge": session.require_fresh_judge,
+                "criteria_count": len(session.structured_criteria),
                 "target_score": session.target_score,
                 "max_rounds": session.max_rounds,
                 "min_score_delta": session.min_score_delta,
@@ -322,6 +432,7 @@ class RelayMcpServer:
                 cwd,
                 checks=args.get("checks"),
                 checkpoint_path=args.get("checkpoint_path"),
+                evidence_artifacts=args.get("evidence_artifacts"),
                 base_ref=args.get("base_ref"),
                 max_diff_chars=int(args.get("max_diff_chars", 16000)),
                 notes=str(args.get("notes") or ""),
@@ -337,6 +448,15 @@ class RelayMcpServer:
             data["audit_md_path"] = str(audit_md)
             return data
 
+        if name == "relay_prepare_judge_brief":
+            return prepare_judge_brief_for_session(
+                Path(str(args["session_path"])).expanduser().resolve(),
+                audit_json_path=args.get("audit_json_path"),
+                audit_md_path=args.get("audit_md_path"),
+                extra_evidence_paths=args.get("extra_evidence_paths"),
+                save_brief=bool(args.get("save_brief", True)),
+            )
+
         if name == "relay_record_review":
             return record_round_review(
                 Path(str(args["session_path"])).expanduser().resolve(),
@@ -346,6 +466,10 @@ class RelayMcpServer:
                 met_criteria=args.get("met_criteria"),
                 gaps=args.get("gaps"),
                 next_plan_rationale=str(args.get("next_plan_rationale") or ""),
+                judge_mode=str(args.get("judge_mode") or "orchestrator"),
+                judge_session_id=args.get("judge_session_id"),
+                blind_issues=args.get("blind_issues"),
+                criterion_judgments=args.get("criterion_judgments"),
                 plan_path=args.get("plan_path"),
                 checkpoint_path=args.get("checkpoint_path"),
                 audit_json_path=args.get("audit_json_path"),

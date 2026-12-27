@@ -38,6 +38,7 @@ def test_mcp_server_initialize_list_and_send_and_wait(tmp_path: Path) -> None:
         "relay_status",
         "relay_iteration_init",
         "relay_audit_run",
+        "relay_prepare_judge_brief",
         "relay_record_review",
         "relay_iteration_status",
     } <= tool_names
@@ -90,6 +91,17 @@ def test_mcp_autonomous_review_and_replan_tools(tmp_path: Path) -> None:
     assert audit_res["all_required_checks_passed"] is True
     assert Path(audit_res["audit_json_path"]).is_file()
 
+    brief1 = server.call_tool(
+        "relay_prepare_judge_brief",
+        {
+            "session_path": session_path,
+            "audit_json_path": audit_res["audit_json_path"],
+            "audit_md_path": audit_res["audit_md_path"],
+        },
+    )
+    assert brief1["round_num"] == 1
+    assert "Phase A — Blind Problem Discovery" in brief1["judge_brief"]
+
     rev1 = server.call_tool(
         "relay_record_review",
         {
@@ -97,6 +109,8 @@ def test_mcp_autonomous_review_and_replan_tools(tmp_path: Path) -> None:
             "score": 74,
             "verdict": "replan",
             "summary": "Missing edge cases",
+            "judge_mode": "fresh_ephemeral",
+            "judge_session_id": "mcp-judge-1",
             "gaps": ["Handle empty payload"],
             "audit_json_path": audit_res["audit_json_path"],
             "audit_md_path": audit_res["audit_md_path"],
@@ -112,6 +126,8 @@ def test_mcp_autonomous_review_and_replan_tools(tmp_path: Path) -> None:
             "score": 90,
             "verdict": "accept",
             "summary": "High quality achieved",
+            "judge_mode": "fresh_ephemeral",
+            "judge_session_id": "mcp-judge-2",
             "gaps": [],
             "audit_json_path": audit_res["audit_json_path"],
         },
