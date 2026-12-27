@@ -3,7 +3,7 @@ from setuptools import find_packages, setup
 
 setup(
     name="codex-relay",
-    version="0.1.0",
+    version="0.1.1",
     description="Real-time desktop relay orchestrator for Codex Desktop.",
     package_dir={"": "src"},
     packages=find_packages(where="src"),

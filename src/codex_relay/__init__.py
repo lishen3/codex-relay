@@ -1,7 +1,7 @@
 """codex-relay: Real-time visible desktop relay orchestrator for Codex."""
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 from codex_relay.config import RelayConfig
 from codex_relay.plan import PlanStep, RelayPlan, load_plan

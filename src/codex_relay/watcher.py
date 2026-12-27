@@ -38,6 +38,7 @@ class RolloutBaseline:
     seen_completed_turn_ids: frozenset[str]
     known_rollout_mtimes: dict[str, float]
     captured_at: float
+    known_rollout_sizes: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -195,10 +196,14 @@ class RolloutWatcher:
     def snapshot_baseline(self, thread_id: str | None = None) -> RolloutBaseline:
         """Capture current rollout file offsets and existing turn IDs before sending a prompt."""
         known_mtimes: dict[str, float] = {}
+        known_sizes: dict[str, int] = {}
         if self.sessions_dir.is_dir():
             for path in self.sessions_dir.rglob("rollout-*.jsonl"):
                 try:
-                    known_mtimes[str(path)] = path.stat().st_mtime
+                    st = path.stat()
+                    key = str(path)
+                    known_mtimes[key] = st.st_mtime
+                    known_sizes[key] = st.st_size
                 except OSError:
                     continue
 
@@ -236,6 +241,7 @@ class RolloutWatcher:
             seen_completed_turn_ids=frozenset(completed_ids),
             known_rollout_mtimes=known_mtimes,
             captured_at=time.monotonic(),
+            known_rollout_sizes=known_sizes,
         )
 
     def _detect_active_rollout(
@@ -248,7 +254,7 @@ class RolloutWatcher:
             if found is not None:
                 if baseline.rollout_path and found == baseline.rollout_path:
                     return found, baseline.file_offset
-                return found, 0
+                return found, baseline.known_rollout_sizes.get(str(found), 0)
             return None, 0
 
         if not self.sessions_dir.is_dir():
@@ -259,15 +265,18 @@ class RolloutWatcher:
         newest_modified: tuple[float, Path] | None = None
         for path in self.sessions_dir.rglob("rollout-*.jsonl"):
             try:
-                mtime = path.stat().st_mtime
+                st = path.stat()
+                mtime = st.st_mtime
+                size = st.st_size
             except OSError:
                 continue
             key = str(path)
             prev_mtime = baseline.known_rollout_mtimes.get(key)
+            prev_size = baseline.known_rollout_sizes.get(key)
             if prev_mtime is None:
                 if newest_new is None or mtime > newest_new[0]:
                     newest_new = (mtime, path)
-            elif mtime > prev_mtime + 1e-6:
+            elif mtime > prev_mtime + 1e-6 or (prev_size is not None and size > prev_size):
                 if newest_modified is None or mtime > newest_modified[0]:
                     newest_modified = (mtime, path)
 
@@ -277,7 +286,7 @@ class RolloutWatcher:
             path = newest_modified[1]
             if baseline.rollout_path and path == baseline.rollout_path:
                 return path, baseline.file_offset
-            return path, 0
+            return path, baseline.known_rollout_sizes.get(str(path), 0)
         return baseline.rollout_path, baseline.file_offset
 
     def wait_for_turn_completion(

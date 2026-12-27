@@ -303,21 +303,46 @@ class CuaDesktopDriver(RelayDriver):
         return candidates[0][1]
 
     def _read_composer_elements(self, window: WindowTarget) -> list[dict[str, Any]]:
-        res = self._bridge.call_tool(
-            "get_window_state",
-            {
-                "pid": window.pid,
-                "window_id": window.window_id,
-                "include_screenshot": False,
-                "tree_format": "elements",
-                "query": "entry|text|button|停止|stop|重试|retry|已在另一个应用中打开|open in another",
-                "timeout_ms": 4000,
-                "session": self.session_label,
-            },
+        passes = (
+            (
+                "entry|text|button|停止|stop|重试|retry|已在另一个应用中打开|open in another",
+                8000,
+                5000,
+            ),
+            (
+                "entry|停止|stop|重试|retry|已在另一个应用中打开|open in another",
+                20000,
+                10000,
+            ),
         )
-        structured = res.get("structuredContent") or {}
-        elements = structured.get("elements") if isinstance(structured, dict) else None
-        return list(elements) if isinstance(elements, list) else []
+        elements: list[dict[str, Any]] = []
+        for idx, (query, timeout_ms, max_elements) in enumerate(passes):
+            res = self._bridge.call_tool(
+                "get_window_state",
+                {
+                    "pid": window.pid,
+                    "window_id": window.window_id,
+                    "include_screenshot": False,
+                    "tree_format": "elements",
+                    "query": query,
+                    "timeout_ms": timeout_ms,
+                    "max_elements": max_elements,
+                    "session": self.session_label,
+                },
+            )
+            structured = res.get("structuredContent") or {}
+            raw = structured.get("elements") if isinstance(structured, dict) else None
+            elements = list(raw) if isinstance(raw, list) else []
+            truncated = bool(structured.get("truncated")) if isinstance(structured, dict) else False
+            busy, locked_reason = _detect_stop_or_lock_state(elements)
+            if busy or locked_reason:
+                return elements
+            if _select_input_element(elements, self.config.input_hints) is not None:
+                return elements
+            if idx == 0 and not truncated and elements:
+                # Retry once with focused query / larger budget in case composer lives deep in a long thread.
+                continue
+        return elements
 
     def is_busy(self, *, title_hint: str | None = None) -> bool | None:
         try:

@@ -125,3 +125,57 @@ def test_start_ack_timeout_when_codex_never_starts(tmp_path: Path) -> None:
     )
     assert outcome.status == "timeout"
     assert outcome.abort_reason and "start_ack_timeout" in outcome.abort_reason
+
+
+def test_wait_resuming_older_non_latest_session_ignores_historical_complete(tmp_path: Path) -> None:
+    """When resuming an older session without --thread-id, never replay its prior task_complete."""
+    old_tid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    newer_tid = "ffffffff-1111-2222-3333-444444444444"
+    old_rollout = tmp_path / "sessions" / "2026" / "12" / "27" / f"rollout-2026-12-27T10-00-00-{old_tid}.jsonl"
+    newer_rollout = tmp_path / "sessions" / "2026" / "12" / "27" / f"rollout-2026-12-27T12-00-00-{newer_tid}.jsonl"
+
+    _append(old_rollout, {"type": "session_meta", "payload": {"id": old_tid, "cwd": "/work/old"}})
+    _append(old_rollout, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "hist-turn"}})
+    _append(
+        old_rollout,
+        {
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "turn_id": "hist-turn", "last_agent_message": "stale reply"},
+        },
+    )
+    time.sleep(0.02)
+    _append(newer_rollout, {"type": "session_meta", "payload": {"id": newer_tid, "cwd": "/work/newer"}})
+
+    watcher = RolloutWatcher(tmp_path)
+    baseline = watcher.snapshot_baseline()
+    assert baseline.rollout_path == newer_rollout
+    assert baseline.known_rollout_sizes[str(old_rollout)] == old_rollout.stat().st_size
+
+    def _resume_old_session() -> None:
+        time.sleep(0.05)
+        _append(old_rollout, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "resumed-turn"}})
+        time.sleep(0.05)
+        _append(
+            old_rollout,
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "resumed-turn",
+                    "last_agent_message": "resumed reply",
+                },
+            },
+        )
+
+    threading.Thread(target=_resume_old_session, daemon=True).start()
+    outcome = watcher.wait_for_turn_completion(
+        baseline,
+        timeout_sec=5.0,
+        start_ack_timeout_sec=2.0,
+        poll_interval_sec=0.02,
+        post_complete_settle_sec=0.0,
+    )
+    assert outcome.status == "completed"
+    assert outcome.thread_id == old_tid
+    assert outcome.turn_id == "resumed-turn"
+    assert outcome.last_agent_message == "resumed reply"
