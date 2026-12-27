@@ -1,0 +1,225 @@
+"""Command-line interface for codex-relay."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Sequence
+
+from codex_relay import __version__
+from codex_relay.config import RelayConfig
+from codex_relay.drivers.cua_desktop import CuaDesktopDriver
+from codex_relay.mcp_server import RelayMcpServer
+from codex_relay.plan import load_plan
+from codex_relay.runner import RelayRunner
+from codex_relay.state import load_checkpoint
+from codex_relay.watcher import RolloutWatcher
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="codex-relay",
+        description="Real-time visible desktop relay orchestrator for Codex Desktop.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--codex-home", type=Path, default=None, help="Override ~/.codex path.")
+    parser.add_argument("--cua-bin", default="cua-driver", help="Path or binary name for cua-driver.")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("doctor", help="Verify cua-driver health, Codex sessions dir, and visible window.")
+
+    p_sess = sub.add_parser("sessions", help="List recent local Codex rollout sessions.")
+    p_sess.add_argument("--limit", type=int, default=15)
+    p_sess.add_argument("--cwd", default=None, help="Filter sessions by exact working directory.")
+    p_sess.add_argument("--json", action="store_true", dest="as_json")
+
+    p_send = sub.add_parser("send", help="Send one prompt visibly to Codex Desktop and wait for completion.")
+    p_send.add_argument("prompt", help="Prompt text to send into the active Codex window.")
+    p_send.add_argument("--thread-id", default=None, help="Bind rollout monitoring to a specific thread_id.")
+    p_send.add_argument("--window-hint", default=None, help="Optional title/app substring hint.")
+    p_send.add_argument("--timeout", type=float, default=1800.0)
+    p_send.add_argument("--start-ack-timeout", type=float, default=45.0)
+    p_send.add_argument("--json", action="store_true", dest="as_json")
+
+    p_run = sub.add_parser("run", help="Run a multi-step YAML/JSON plan visibly in Codex Desktop.")
+    p_run.add_argument("plan", type=Path, help="Path to YAML or JSON plan file.")
+    p_run.add_argument("--thread-id", default=None)
+    p_run.add_argument("--resume", type=Path, default=None, help="Resume from an existing checkpoint JSON.")
+    p_run.add_argument("--state-dir", type=Path, default=None, help="Directory for checkpoints and reports.")
+    p_run.add_argument("--json", action="store_true", dest="as_json")
+
+    p_watch = sub.add_parser("watch", help="Watch the next Codex turn completion in rollout logs (read-only).")
+    p_watch.add_argument("--thread-id", default=None)
+    p_watch.add_argument("--timeout", type=float, default=1800.0)
+    p_watch.add_argument("--start-ack-timeout", type=float, default=300.0)
+
+    p_status = sub.add_parser("status", help="Inspect a checkpoint JSON file.")
+    p_status.add_argument("checkpoint", type=Path)
+
+    sub.add_parser("mcp", help="Run codex-relay as a stdio MCP server.")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    config = RelayConfig(cua_driver_bin=args.cua_bin)
+    if args.codex_home is not None:
+        config.codex_home = args.codex_home.expanduser()
+
+    watcher = RolloutWatcher(config.codex_home)
+
+    if args.command == "mcp":
+        return RelayMcpServer(config).serve_stdio()
+
+    if args.command == "sessions":
+        sessions = watcher.list_sessions(limit=args.limit, cwd_filter=args.cwd)
+        if args.as_json:
+            print(
+                json.dumps(
+                    [
+                        {
+                            "thread_id": s.thread_id,
+                            "cwd": s.cwd,
+                            "title": s.title,
+                            "size_bytes": s.size_bytes,
+                            "rollout_path": str(s.rollout_path),
+                        }
+                        for s in sessions
+                    ],
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+        if not sessions:
+            print("No Codex sessions found.")
+            return 0
+        for s in sessions:
+            print(f"{s.thread_id}  cwd={s.cwd or '-'}  title={s.title or '-'}")
+        return 0
+
+    if args.command == "status":
+        state = load_checkpoint(args.checkpoint)
+        print(json.dumps(state.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "watch":
+        baseline = watcher.snapshot_baseline(thread_id=args.thread_id)
+        print(f"Watching Codex rollout logs under {watcher.sessions_dir} ...", file=sys.stderr)
+        outcome = watcher.wait_for_turn_completion(
+            baseline,
+            thread_id=args.thread_id,
+            timeout_sec=args.timeout,
+            start_ack_timeout_sec=args.start_ack_timeout,
+            poll_interval_sec=config.poll_interval_sec,
+        )
+        print(
+            json.dumps(
+                {
+                    "status": outcome.status,
+                    "thread_id": outcome.thread_id,
+                    "turn_id": outcome.turn_id,
+                    "duration_ms": outcome.duration_ms,
+                    "tool_calls_count": outcome.tool_calls_count,
+                    "last_agent_message": outcome.last_agent_message,
+                    "abort_reason": outcome.abort_reason,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0 if outcome.status == "completed" else 1
+
+    with CuaDesktopDriver(config) as driver:
+        if args.command == "doctor":
+            health = driver.health_check()
+            payload = {
+                "ok": health.ok and config.sessions_dir.is_dir(),
+                "driver": health.driver_name,
+                "driver_message": health.message,
+                "codex_home": str(config.codex_home),
+                "sessions_dir_exists": config.sessions_dir.is_dir(),
+                "window": {
+                    "pid": health.window.pid,
+                    "window_id": health.window.window_id,
+                    "app_name": health.window.app_name,
+                    "title": health.window.title,
+                }
+                if health.window
+                else None,
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0 if payload["ok"] and payload["window"] is not None else 1
+
+        runner = RelayRunner(driver, watcher, config, on_log=lambda m: print(m, file=sys.stderr))
+
+        if args.command == "send":
+            outcome = runner.send_and_wait(
+                args.prompt,
+                thread_id=args.thread_id,
+                title_hint=args.window_hint,
+                timeout_sec=args.timeout,
+                start_ack_timeout_sec=args.start_ack_timeout,
+            )
+            if args.as_json:
+                print(
+                    json.dumps(
+                        {
+                            "status": outcome.status,
+                            "thread_id": outcome.thread_id,
+                            "turn_id": outcome.turn_id,
+                            "duration_ms": outcome.duration_ms,
+                            "elapsed_wall_sec": round(outcome.elapsed_wall_sec, 3),
+                            "tool_calls_count": outcome.tool_calls_count,
+                            "last_agent_message": outcome.last_agent_message,
+                            "abort_reason": outcome.abort_reason,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"Status: {outcome.status} (thread={outcome.thread_id}, turn={outcome.turn_id})")
+                if outcome.last_agent_message:
+                    print("\n--- Codex Reply ---")
+                    print(outcome.last_agent_message)
+            return 0 if outcome.status == "completed" else 1
+
+        if args.command == "run":
+            plan = load_plan(args.plan)
+            summary = runner.run_plan(
+                plan,
+                resume_from=args.resume,
+                thread_id=args.thread_id,
+                state_dir=args.state_dir,
+            )
+            payload = {
+                "run_id": summary.run_id,
+                "status": summary.status,
+                "passed_steps": summary.passed_steps,
+                "failed_steps": summary.failed_steps,
+                "total_steps": summary.total_steps,
+                "thread_id": summary.thread_id,
+                "checkpoint_path": str(summary.checkpoint_path),
+                "report_path": str(summary.report_path),
+            }
+            if args.as_json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"Run {summary.run_id}: {summary.status} "
+                    f"({summary.passed_steps}/{summary.total_steps} passed)"
+                )
+                print(f"Checkpoint: {summary.checkpoint_path}")
+                print(f"Report:     {summary.report_path}")
+            return 0 if summary.status == "completed" else 1
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

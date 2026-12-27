@@ -1,0 +1,33 @@
+name: feature-implementation-relay
+description: Example multi-step plan dispatched visibly to Codex Desktop with local test verification and auto-rework.
+cwd: .
+default_timeout_sec: 1800
+start_ack_timeout_sec: 45
+max_consecutive_failures: 2
+
+steps:
+  - id: step-01-plan
+    title: Inspect repository and write minimal implementation plan
+    prompt: |
+      Read the repository structure and existing tests.
+      Summarize the minimal files to change for this task and confirm no unrelated files will be touched.
+      End your reply with `PLAN_READY`.
+    require_reply_contains:
+      - PLAN_READY
+    max_retries: 1
+
+  - id: step-02-implement
+    title: Implement core changes and unit tests
+    prompt: |
+      Implement the changes from step 1 and add focused unit tests covering happy paths and edge cases.
+      Run the local test suite before finishing and report the exact exit code.
+    verify_cmd: pytest -q
+    max_retries: 2
+    stop_on_fail: true
+
+  - id: step-03-docs
+    title: Update documentation and final diff check
+    prompt: |
+      Update README / changelog for the new behavior and run `git diff --check` to ensure clean formatting.
+    verify_cmd: git diff --check
+    max_retries: 1
