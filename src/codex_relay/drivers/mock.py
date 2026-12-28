@@ -9,7 +9,7 @@ import time
 from typing import Callable
 import uuid
 
-from codex_relay.drivers.base import DriverHealth, RelayDriver, WindowTarget
+from codex_relay.drivers.base import DriverHealth, RelayDriver, UiState, WindowTarget
 
 
 class MockDesktopDriver(RelayDriver):
@@ -24,12 +24,16 @@ class MockDesktopDriver(RelayDriver):
         thread_id: str | None = None,
         cwd: str | Path | None = None,
         responder: Callable[[str, int], tuple[str, str]] | None = None,
+        rate_limits_provider: Callable[[str, int], dict | None] | None = None,
+        ui_state_provider: Callable[[int], UiState] | None = None,
         delay_sec: float = 0.05,
     ) -> None:
         self.rollout_path = Path(rollout_path)
         self.thread_id = thread_id or str(uuid.uuid4())
         self.cwd = str(cwd) if cwd is not None else str(self.rollout_path.parent)
         self.responder = responder
+        self.rate_limits_provider = rate_limits_provider
+        self.ui_state_provider = ui_state_provider
         self.delay_sec = delay_sec
         self.sent_prompts: list[str] = []
         self._busy = False
@@ -53,6 +57,11 @@ class MockDesktopDriver(RelayDriver):
 
     def is_busy(self, *, title_hint: str | None = None) -> bool | None:
         return self._busy
+
+    def inspect_ui_state(self, *, title_hint: str | None = None) -> UiState:
+        if self.ui_state_provider is not None:
+            return self.ui_state_provider(len(self.sent_prompts))
+        return UiState(busy=self._busy)
 
     def send_prompt(self, prompt: str, *, title_hint: str | None = None) -> WindowTarget:
         idx = len(self.sent_prompts) + 1
@@ -90,6 +99,16 @@ class MockDesktopDriver(RelayDriver):
             reply = f"Completed turn {idx}: {prompt[:60]}"
             if self.responder is not None:
                 status, reply = self.responder(prompt, idx)
+            if self.rate_limits_provider is not None:
+                rl = self.rate_limits_provider(prompt, idx)
+                if rl is not None:
+                    self._append(
+                        {
+                            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                            "type": "event_msg",
+                            "payload": {"type": "token_count", "rate_limits": rl},
+                        }
+                    )
             done_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
             if status == "aborted":
                 self._append(

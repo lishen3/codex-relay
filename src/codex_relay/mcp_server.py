@@ -17,6 +17,8 @@ from codex_relay.iteration import (
     prepare_judge_brief_for_session,
     record_round_review,
 )
+from codex_relay.night_mode import NightModeConfig
+from codex_relay.notifier import NotificationConfig, Notifier
 from codex_relay.plan import load_plan
 from codex_relay.runner import RelayRunner
 from codex_relay.state import load_checkpoint
@@ -59,14 +61,56 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "relay_quota",
+        "description": "Read the latest native Codex rate-limit usage percentage and exact reset timestamp from local rollout logs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "thread_id": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "relay_run_plan",
-        "description": "Run a multi-step YAML/JSON plan visibly inside Codex Desktop with local verification and auto-rework.",
+        "description": "Run a multi-step YAML/JSON plan visibly inside Codex Desktop with local verification, auto-rework, night mode, quota auto-resume, and mobile notifications.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "plan_path": {"type": "string", "minLength": 1},
                 "thread_id": {"type": "string"},
                 "resume_from": {"type": "string"},
+                "night_mode": {
+                    "type": "object",
+                    "properties": {
+                        "enabled": {"type": "boolean"},
+                        "stop_at": {"type": "string"},
+                        "max_runtime_hours": {"type": "number", "minimum": 0.1},
+                        "max_retries_per_step": {"type": "integer", "minimum": 0},
+                        "max_quota_wait_hours": {"type": "number", "minimum": 0},
+                        "quota_resume_buffer_sec": {"type": "number", "minimum": 0},
+                        "pause_on_approval": {"type": "boolean"},
+                        "pause_on_budget_limit": {"type": "boolean"},
+                        "pause_at_used_percent": {"type": "number", "minimum": 1, "maximum": 100},
+                        "git_branch_guard": {"type": "boolean"},
+                        "generate_morning_report": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
+                "notifications": {
+                    "type": "object",
+                    "properties": {
+                        "feishu_webhook": {"type": "string"},
+                        "feishu_secret": {"type": "string"},
+                        "wecom_webhook": {"type": "string"},
+                        "serverchan_key": {"type": "string"},
+                        "telegram_bot_token": {"type": "string"},
+                        "telegram_chat_id": {"type": "string"},
+                        "dingtalk_webhook": {"type": "string"},
+                        "generic_webhook": {"type": "string"},
+                    },
+                    "additionalProperties": False,
+                },
             },
             "required": ["plan_path"],
             "additionalProperties": False,
@@ -370,14 +414,32 @@ class RelayMcpServer:
                 "abort_reason": outcome.abort_reason,
             }
 
+        if name == "relay_quota":
+            snap = self.watcher.read_latest_quota(thread_id=args.get("thread_id"))
+            if snap is None:
+                return {"found": False, "message": "No rate_limits events found in local Codex rollout logs."}
+            return {"found": True, **snap.to_dict()}
+
         if name == "relay_run_plan":
             plan = load_plan(str(args["plan_path"]))
             runner = RelayRunner(self._get_driver(), self.watcher, self.config)
             resume_path = Path(args["resume_from"]) if args.get("resume_from") else None
+            nm_override = (
+                NightModeConfig.from_dict(args["night_mode"])
+                if isinstance(args.get("night_mode"), dict)
+                else None
+            )
+            notifier_override = (
+                Notifier(NotificationConfig.from_dict(args["notifications"], use_env=True))
+                if isinstance(args.get("notifications"), dict)
+                else None
+            )
             summary = runner.run_plan(
                 plan,
                 resume_from=resume_path,
                 thread_id=args.get("thread_id"),
+                night_mode=nm_override,
+                notifier=notifier_override,
             )
             return {
                 "run_id": summary.run_id,
@@ -386,8 +448,12 @@ class RelayMcpServer:
                 "failed_steps": summary.failed_steps,
                 "total_steps": summary.total_steps,
                 "thread_id": summary.thread_id,
+                "git_branch": summary.git_branch,
+                "quota_waits_count": summary.quota_waits_count,
+                "pause_reason": summary.pause_reason,
                 "checkpoint_path": str(summary.checkpoint_path),
                 "report_path": str(summary.report_path),
+                "morning_report_path": str(summary.morning_report_path) if summary.morning_report_path else None,
             }
 
         if name == "relay_status":

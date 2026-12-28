@@ -9,6 +9,9 @@ from typing import Any
 
 import yaml
 
+from codex_relay.night_mode import NightModeConfig
+from codex_relay.notifier import NotificationConfig
+
 
 DEFAULT_RETRY_TEMPLATE = (
     "Local verification failed for step '{step_id}' (exit code {exit_code}).\n"
@@ -70,6 +73,10 @@ class RelayPlan:
     thread_id: str | None = None
     window_title_hint: str | None = None
     max_consecutive_failures: int = 2
+    night_mode: NightModeConfig = field(default_factory=NightModeConfig)
+    notifications: NotificationConfig = field(
+        default_factory=lambda: NotificationConfig.from_dict(None, use_env=True)
+    )
     source_path: Path | None = None
 
     def step_fingerprints(self) -> dict[str, str]:
@@ -164,6 +171,16 @@ def parse_plan_dict(data: dict[str, Any], *, source_path: Path | None = None) ->
             )
         )
 
+    raw_night = data.get("night_mode")
+    if raw_night is not None and not isinstance(raw_night, dict):
+        raise ValueError("Plan 'night_mode' must be a mapping if set.")
+    night_mode_cfg = NightModeConfig.from_dict(raw_night) if isinstance(raw_night, dict) else NightModeConfig()
+
+    raw_notify = data.get("notifications")
+    if raw_notify is not None and not isinstance(raw_notify, dict):
+        raise ValueError("Plan 'notifications' must be a mapping if set.")
+    notify_cfg = NotificationConfig.from_dict(raw_notify, use_env=True)
+
     return RelayPlan(
         name=name,
         description=str(data.get("description") or "").strip(),
@@ -173,6 +190,8 @@ def parse_plan_dict(data: dict[str, Any], *, source_path: Path | None = None) ->
         if data.get("window_title_hint")
         else None,
         max_consecutive_failures=max(1, int(data.get("max_consecutive_failures", 2))),
+        night_mode=night_mode_cfg,
+        notifications=notify_cfg,
         steps=steps,
         source_path=source_path,
     )

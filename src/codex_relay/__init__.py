@@ -1,7 +1,7 @@
 """codex-relay: Real-time visible desktop relay orchestrator for Codex."""
 from __future__ import annotations
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 from codex_relay.acceptance import (
     AcceptanceCriterion,
@@ -20,7 +20,23 @@ from codex_relay.iteration import (
     prepare_judge_brief_for_session,
     record_round_review,
 )
+from codex_relay.night_mode import (
+    GitBranchGuardResult,
+    NightModeConfig,
+    ensure_safe_night_branch,
+    render_morning_report,
+    resolve_deadline_epoch,
+)
+from codex_relay.notifier import NotificationConfig, NotificationEvent, Notifier
 from codex_relay.plan import PlanStep, RelayPlan, load_plan
+from codex_relay.recovery import (
+    FailureClassification,
+    QuotaSnapshot,
+    QuotaWaitDecision,
+    QuotaWindow,
+    classify_failure,
+    compute_quota_wait_plan,
+)
 from codex_relay.runner import RelayRunner, RunSummary
 from codex_relay.watcher import RolloutWatcher, SessionInfo, TurnOutcome
 
@@ -33,8 +49,17 @@ __all__ = [
     "BlindIssue",
     "CriterionJudgment",
     "EvidenceArtifact",
+    "FailureClassification",
+    "GitBranchGuardResult",
     "IterationSession",
+    "NightModeConfig",
+    "NotificationConfig",
+    "NotificationEvent",
+    "Notifier",
     "PlanStep",
+    "QuotaSnapshot",
+    "QuotaWaitDecision",
+    "QuotaWindow",
     "RelayConfig",
     "RelayPlan",
     "RelayRunner",
@@ -45,10 +70,15 @@ __all__ = [
     "SessionInfo",
     "TurnOutcome",
     "build_fresh_judge_brief",
+    "classify_failure",
     "collect_audit_bundle",
+    "compute_quota_wait_plan",
     "create_iteration",
+    "ensure_safe_night_branch",
     "load_iteration",
     "load_plan",
     "prepare_judge_brief_for_session",
     "record_round_review",
+    "render_morning_report",
+    "resolve_deadline_epoch",
 ]

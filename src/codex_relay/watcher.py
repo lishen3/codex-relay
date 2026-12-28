@@ -9,6 +9,9 @@ import sqlite3
 import time
 from typing import Any, Callable
 
+from codex_relay.drivers.base import UiState
+from codex_relay.recovery import QuotaSnapshot
+
 
 ROLLOUT_ID_RE = re.compile(
     r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$"
@@ -48,7 +51,7 @@ class RolloutBaseline:
 class TurnOutcome:
     """Structured outcome parsed from Codex rollout JSONL turn lifecycle events."""
 
-    status: str  # "completed" | "aborted" | "timeout" | "ambiguous"
+    status: str  # "completed" | "aborted" | "timeout" | "ambiguous" | "approval_required" | "quota_exhausted"
     thread_id: str | None = None
     rollout_path: Path | None = None
     turn_id: str | None = None
@@ -60,6 +63,8 @@ class TurnOutcome:
     tool_calls_count: int = 0
     events_observed: int = 0
     elapsed_wall_sec: float = 0.0
+    quota_snapshot: QuotaSnapshot | None = None
+    ui_quota_hint: str = ""
     raw_event: dict[str, Any] = field(default_factory=dict)
 
 
@@ -79,6 +84,7 @@ class _CandidateTracker:
     tool_calls: int = 0
     events_observed: int = 0
     last_assistant_text: str = ""
+    last_quota: QuotaSnapshot | None = None
     terminal_status: str | None = None  # "completed" | "aborted"
     terminal_event: dict[str, Any] = field(default_factory=dict)
     terminal_payload: dict[str, Any] = field(default_factory=dict)
@@ -216,6 +222,31 @@ class RolloutWatcher:
             reverse=True,
         )
         return matches[0] if matches else None
+
+    def read_latest_quota(
+        self,
+        *,
+        thread_id: str | None = None,
+        scan_limit: int = 10,
+    ) -> QuotaSnapshot | None:
+        """Read the latest native rate_limits snapshot from local Codex rollout logs (read-only)."""
+        if not self.sessions_dir.is_dir():
+            return None
+        if thread_id:
+            found = self.find_rollout_for_thread(thread_id)
+            paths = [found] if found is not None else []
+        else:
+            paths = sorted(
+                self.sessions_dir.rglob("rollout-*.jsonl"),
+                key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+                reverse=True,
+            )[: max(1, scan_limit)]
+
+        for path in paths:
+            snap = _extract_latest_quota_from_file(path)
+            if snap is not None:
+                return snap
+        return None
 
     def snapshot_baseline(self, thread_id: str | None = None) -> RolloutBaseline:
         """Capture current rollout file offsets and existing turn IDs before sending a prompt."""
@@ -409,6 +440,15 @@ class RolloutWatcher:
                 continue
 
             sub = payload.get("type")
+            if sub == "token_count":
+                snap = QuotaSnapshot.from_rate_limits_payload(
+                    payload.get("rate_limits"),
+                    captured_at=str(ev.get("timestamp") or "") or None,
+                )
+                if snap is not None:
+                    tracker.last_quota = snap
+                continue
+
             if sub == "user_message" and norm_prompt_hint:
                 msg_text = payload.get("message") or payload.get("text")
                 if isinstance(msg_text, str) and msg_text.strip():
@@ -492,12 +532,18 @@ class RolloutWatcher:
         post_complete_settle_sec: float = 1.0,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         ui_busy_check: Callable[[], bool | None] | None = None,
+        ui_state_check: Callable[[], UiState | None] | None = None,
+        ui_poll_interval_sec: float = 5.0,
+        pause_on_approval: bool = False,
     ) -> TurnOutcome:
         """Block until Codex emits task_complete or turn_aborted for the newly dispatched turn."""
         t0 = time.monotonic()
         norm_prompt_hint = _normalize_prompt_snippet(prompt_hint)
         trackers: dict[str, _CandidateTracker] = {}
         locked_key: str | None = None
+        last_ui_poll = 0.0
+        approval_hits = 0
+        quota_ui_hits = 0
 
         while True:
             elapsed = time.monotonic() - t0
@@ -513,6 +559,7 @@ class RolloutWatcher:
                     tool_calls_count=(locked.tool_calls if locked else 0),
                     events_observed=(locked.events_observed if locked else 0),
                     elapsed_wall_sec=elapsed,
+                    quota_snapshot=(locked.last_quota if locked else None),
                 )
 
             for cand_path in self._discover_candidate_rollouts(baseline, thread_id):
@@ -585,6 +632,7 @@ class RolloutWatcher:
                         tool_calls_count=chosen.tool_calls,
                         events_observed=chosen.events_observed,
                         elapsed_wall_sec=time.monotonic() - t0,
+                        quota_snapshot=chosen.last_quota,
                         raw_event=ev,
                     )
                 if chosen.terminal_status == "aborted":
@@ -603,10 +651,63 @@ class RolloutWatcher:
                         tool_calls_count=chosen.tool_calls,
                         events_observed=chosen.events_observed,
                         elapsed_wall_sec=time.monotonic() - t0,
+                        quota_snapshot=chosen.last_quota,
                         raw_event=ev,
                     )
 
+            # Periodic live UI inspection for approval prompts and quota banners.
+            now_mono = time.monotonic()
+            if ui_state_check is not None and (now_mono - last_ui_poll) >= max(0.05, ui_poll_interval_sec):
+                last_ui_poll = now_mono
+                ui = ui_state_check()
+                if ui is not None:
+                    cur = trackers.get(locked_key) if locked_key else None
+                    if pause_on_approval and ui.approval_pending:
+                        approval_hits += 1
+                        if approval_hits >= 2:
+                            return TurnOutcome(
+                                status="approval_required",
+                                thread_id=(cur.thread_id if cur else thread_id),
+                                rollout_path=(cur.path if cur else None),
+                                turn_id=(cur.active_turn_id if cur else None),
+                                started_at=(cur.started_at if cur else None),
+                                last_agent_message=(cur.last_assistant_text if cur else ""),
+                                abort_reason=(
+                                    f"approval_required: {ui.approval_excerpt or 'Manual approval prompt visible in Codex Desktop'}"
+                                ),
+                                tool_calls_count=(cur.tool_calls if cur else 0),
+                                events_observed=(cur.events_observed if cur else 0),
+                                elapsed_wall_sec=time.monotonic() - t0,
+                                quota_snapshot=(cur.last_quota if cur else None),
+                            )
+                    else:
+                        approval_hits = 0
+
+                    if ui.quota_limited and ui.busy is not True:
+                        quota_ui_hits += 1
+                        if quota_ui_hits >= 2:
+                            snap = (cur.last_quota if cur else None) or self.read_latest_quota(
+                                thread_id=(cur.thread_id if cur else thread_id)
+                            )
+                            return TurnOutcome(
+                                status="quota_exhausted",
+                                thread_id=(cur.thread_id if cur else thread_id),
+                                rollout_path=(cur.path if cur else None),
+                                turn_id=(cur.active_turn_id if cur else None),
+                                started_at=(cur.started_at if cur else None),
+                                last_agent_message=(cur.last_assistant_text if cur else ""),
+                                abort_reason=ui.quota_hint_text or "Codex Desktop reported usage/rate limit reached",
+                                tool_calls_count=(cur.tool_calls if cur else 0),
+                                events_observed=(cur.events_observed if cur else 0),
+                                elapsed_wall_sec=time.monotonic() - t0,
+                                quota_snapshot=snap,
+                                ui_quota_hint=ui.quota_hint_text,
+                            )
+                    else:
+                        quota_ui_hits = 0
+
             if locked_key is None and elapsed >= start_ack_timeout_sec:
+                latest_q = self.read_latest_quota(thread_id=thread_id)
                 return TurnOutcome(
                     status="timeout",
                     thread_id=thread_id,
@@ -615,6 +716,7 @@ class RolloutWatcher:
                     abort_reason="start_ack_timeout: no new task_started observed in Codex rollout logs",
                     events_observed=sum(t.events_observed for t in trackers.values()),
                     elapsed_wall_sec=elapsed,
+                    quota_snapshot=latest_q,
                 )
 
             time.sleep(poll_interval_sec)
@@ -660,6 +762,41 @@ def _update_prompt_match(tracker: _CandidateTracker, observed_text: str, norm_pr
         tracker.matched_prompt = True
     elif tracker.matched_prompt is not True:
         tracker.matched_prompt = False
+
+
+def _extract_latest_quota_from_file(path: Path, *, max_tail_bytes: int = 512_000) -> QuotaSnapshot | None:
+    if not path.is_file():
+        return None
+    try:
+        size = path.stat().st_size
+        start = max(0, size - max_tail_bytes)
+        with path.open("rb") as fh:
+            fh.seek(start)
+            if start > 0:
+                fh.readline()  # discard partial first line
+            lines = fh.readlines()
+    except OSError:
+        return None
+    for raw_line in reversed(lines):
+        text = raw_line.decode("utf-8", errors="replace").strip()
+        if not text or "token_count" not in text:
+            continue
+        try:
+            ev = json.loads(text)
+        except ValueError:
+            continue
+        if ev.get("type") != "event_msg":
+            continue
+        payload = ev.get("payload")
+        if not isinstance(payload, dict) or payload.get("type") != "token_count":
+            continue
+        snap = QuotaSnapshot.from_rate_limits_payload(
+            payload.get("rate_limits"),
+            captured_at=str(ev.get("timestamp") or "") or None,
+        )
+        if snap is not None:
+            return snap
+    return None
 
 
 def _extract_message_text(payload: dict[str, Any]) -> str:

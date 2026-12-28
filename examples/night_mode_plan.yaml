@@ -1,0 +1,52 @@
+# codex-relay v0.5.0 夜间托管 + 额度恢复自动续跑 + 飞书/微信通知示例计划
+name: overnight-unattended-plan
+description: 睡前排好任务队列，额度耗尽自动等待恢复，遇审批自动暂停并推送手机通知。
+cwd: .
+max_consecutive_failures: 2
+
+# 夜间托管边界配置
+night_mode:
+  enabled: true
+  stop_at: "08:00"               # 本地时间到点自动收尾（支持跨午夜，如 23:30 -> 次日 08:00）
+  max_runtime_hours: 8.0         # 最长总运行时间（与 stop_at 取较早者）
+  max_retries_per_step: 2        # 单步代码返工次数封顶
+  max_quota_wait_hours: 6.0      # 额度耗尽时最长等待时间（超出则干净暂停）
+  quota_resume_buffer_sec: 45    # 额度重置后缓冲秒数
+  pause_on_approval: true        # 检测到桌面端权限审批弹窗立即暂停
+  pause_on_budget_limit: true    # 触发预算上限时暂停
+  pause_at_used_percent: null    # 可选软阈值（例如 95.0，保留 5% 额度给白天）
+  git_branch_guard: true         # 禁止直接改 main/master，自动新建并切到 codex-relay/night-* 分支
+  generate_morning_report: true  # 结束/暂停时自动生成 morning_report.md 晨间验收报告
+
+# 手机通知配置（推荐通过环境变量传入密钥，不要把真实 Webhook/SendKey 提交进 Git！）
+#   CODEX_RELAY_FEISHU_WEBHOOK / CODEX_RELAY_FEISHU_SECRET
+#   CODEX_RELAY_WECOM_WEBHOOK        (企业微信群机器人)
+#   CODEX_RELAY_SERVERCHAN_KEY       (Server酱 个人微信推送)
+#   CODEX_RELAY_TELEGRAM_BOT_TOKEN / CODEX_RELAY_TELEGRAM_CHAT_ID
+#   CODEX_RELAY_DINGTALK_WEBHOOK / CODEX_RELAY_WEBHOOK_URL
+notifications:
+  events:
+    - quota_wait
+    - quota_resumed
+    - approval_required
+    - step_failed
+    - paused
+    - finished
+
+steps:
+  - id: step-01
+    title: 修复核心逻辑并补齐单测
+    prompt: |
+      请检查当前项目的核心模块，修复已有 TODO/边界问题，并为关键路径补充单元测试。
+      完成后简述改动点与测试结果。
+    verify_cmd: pytest -q
+    max_retries: 2
+    timeout_sec: 1800
+
+  - id: step-02
+    title: 全面回归检查与清理
+    prompt: |
+      请运行完整测试套件并检查 git diff，确保无多余调试输出或格式问题，最后给出简明交付总结。
+    verify_cmd: pytest -q
+    max_retries: 1
+    timeout_sec: 1200

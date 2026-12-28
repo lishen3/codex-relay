@@ -17,6 +17,8 @@ from codex_relay.iteration import (
     run_cli_iteration_loop,
 )
 from codex_relay.mcp_server import RelayMcpServer
+from codex_relay.night_mode import NightModeConfig
+from codex_relay.notifier import NotificationConfig, NotificationEvent, Notifier
 from codex_relay.plan import load_plan
 from codex_relay.runner import RelayRunner
 from codex_relay.state import load_checkpoint
@@ -60,7 +62,31 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--thread-id", default=None)
     p_run.add_argument("--resume", type=Path, default=None, help="Resume from an existing checkpoint JSON.")
     p_run.add_argument("--state-dir", type=Path, default=None, help="Directory for checkpoints and reports.")
+    p_run.add_argument("--night-mode", action="store_true", help="Enable unattended night mode guardrails.")
+    p_run.add_argument("--stop-at", default=None, help="Night-mode wall-clock cutoff (local HH:MM, e.g. 08:00).")
+    p_run.add_argument("--max-hours", type=float, default=None, help="Night-mode maximum runtime hours.")
+    p_run.add_argument("--max-quota-wait", type=float, default=None, help="Max hours to wait for quota reset.")
+    p_run.add_argument("--no-git-branch-guard", action="store_true", help="Disable auto-branching off main/master.")
+    p_run.add_argument("--feishu-webhook", default=None, help="Feishu robot webhook URL (or CODEX_RELAY_FEISHU_WEBHOOK).")
+    p_run.add_argument("--wecom-webhook", default=None, help="WeCom robot webhook URL (or CODEX_RELAY_WECOM_WEBHOOK).")
+    p_run.add_argument("--serverchan-key", default=None, help="ServerChan SendKey for personal WeChat push.")
+    p_run.add_argument("--webhook", default=None, help="Generic JSON webhook URL.")
     p_run.add_argument("--json", action="store_true", dest="as_json")
+
+    p_quota = sub.add_parser("quota", help="Show latest local Codex rate-limit usage and reset countdown.")
+    p_quota.add_argument("--thread-id", default=None, help="Optional thread_id to inspect.")
+    p_quota.add_argument("--json", action="store_true", dest="as_json")
+
+    p_ntest = sub.add_parser("notify-test", help="Send a test mobile/webhook notification.")
+    p_ntest.add_argument("--feishu-webhook", default=None)
+    p_ntest.add_argument("--feishu-secret", default=None)
+    p_ntest.add_argument("--wecom-webhook", default=None)
+    p_ntest.add_argument("--serverchan-key", default=None)
+    p_ntest.add_argument("--telegram-token", default=None)
+    p_ntest.add_argument("--telegram-chat-id", default=None)
+    p_ntest.add_argument("--dingtalk-webhook", default=None)
+    p_ntest.add_argument("--webhook", default=None)
+    p_ntest.add_argument("--json", action="store_true", dest="as_json")
 
     p_watch = sub.add_parser("watch", help="Watch the next Codex turn completion in rollout logs (read-only).")
     p_watch.add_argument("--thread-id", default=None)
@@ -175,6 +201,56 @@ def main(argv: Sequence[str] | None = None) -> int:
         state = load_checkpoint(args.checkpoint)
         print(json.dumps(state.to_dict(), ensure_ascii=False, indent=2))
         return 0
+
+    if args.command == "quota":
+        snap = watcher.read_latest_quota(thread_id=args.thread_id)
+        if snap is None:
+            payload = {"found": False, "message": "No rate_limits events found in local Codex sessions."}
+            print(json.dumps(payload, ensure_ascii=False, indent=2) if args.as_json else payload["message"])
+            return 1
+        payload = {"found": True, **snap.to_dict()}
+        if args.as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"Codex Quota ({snap.limit_id or 'codex'}): {snap.summary_text()}")
+            if snap.primary and snap.primary.resets_at_iso():
+                print(f"Primary resets at:   {snap.primary.resets_at_iso()}")
+            if snap.secondary and snap.secondary.resets_at_iso():
+                print(f"Secondary resets at: {snap.secondary.resets_at_iso()}")
+        return 0
+
+    if args.command == "notify-test":
+        ncfg = NotificationConfig.from_dict(
+            {
+                "feishu_webhook": args.feishu_webhook,
+                "feishu_secret": args.feishu_secret,
+                "wecom_webhook": args.wecom_webhook,
+                "serverchan_key": args.serverchan_key,
+                "telegram_bot_token": args.telegram_token,
+                "telegram_chat_id": args.telegram_chat_id,
+                "dingtalk_webhook": args.dingtalk_webhook,
+                "generic_webhook": args.webhook,
+            },
+            use_env=True,
+        )
+        if not ncfg.has_any_channel():
+            msg = "No notification channels configured. Pass --feishu-webhook / --wecom-webhook / --serverchan-key or set CODEX_RELAY_* env vars."
+            print(msg, file=sys.stderr)
+            return 1
+        notifier = Notifier(ncfg, on_log=lambda m: print(m, file=sys.stderr))
+        results = notifier.notify(
+            NotificationEvent(
+                event_type="test",
+                level="info",
+                title="Codex Relay 测试通知",
+                plan_name="notify-test",
+                progress="测试连接正常",
+                summary="这是一条来自 codex-relay v0.5.0 的手机推送连通性测试消息。",
+                details={"已配置通道": ", ".join(ncfg.configured_channels())},
+            )
+        )
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+        return 0 if results and all(r.get("ok") for r in results.values()) else 1
 
     if args.command == "audit":
         cwd = args.cwd.expanduser().resolve()
@@ -308,11 +384,60 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "run":
             plan = load_plan(args.plan)
+            nm = plan.night_mode
+            if (
+                args.night_mode
+                or args.stop_at is not None
+                or args.max_hours is not None
+                or args.max_quota_wait is not None
+                or args.no_git_branch_guard
+            ):
+                nm = NightModeConfig(
+                    enabled=True if (args.night_mode or args.stop_at or args.max_hours) else nm.enabled,
+                    stop_at=args.stop_at if args.stop_at is not None else nm.stop_at,
+                    max_runtime_hours=args.max_hours if args.max_hours is not None else nm.max_runtime_hours,
+                    max_retries_per_step=nm.max_retries_per_step,
+                    max_iterations=nm.max_iterations,
+                    max_quota_wait_hours=(
+                        args.max_quota_wait if args.max_quota_wait is not None else nm.max_quota_wait_hours
+                    ),
+                    quota_resume_buffer_sec=nm.quota_resume_buffer_sec,
+                    pause_on_approval=nm.pause_on_approval,
+                    pause_on_budget_limit=nm.pause_on_budget_limit,
+                    pause_at_used_percent=nm.pause_at_used_percent,
+                    git_branch_guard=False if args.no_git_branch_guard else nm.git_branch_guard,
+                    protected_branches=nm.protected_branches,
+                    branch_prefix=nm.branch_prefix,
+                    generate_morning_report=nm.generate_morning_report,
+                    transient_max_retries=nm.transient_max_retries,
+                    transient_backoff_base_sec=nm.transient_backoff_base_sec,
+                    ui_poll_interval_sec=nm.ui_poll_interval_sec,
+                )
+
+            ncfg = NotificationConfig.from_dict(
+                {
+                    "feishu_webhook": args.feishu_webhook or plan.notifications.feishu_webhook,
+                    "feishu_secret": plan.notifications.feishu_secret,
+                    "wecom_webhook": args.wecom_webhook or plan.notifications.wecom_webhook,
+                    "serverchan_key": args.serverchan_key or plan.notifications.serverchan_key,
+                    "telegram_bot_token": plan.notifications.telegram_bot_token,
+                    "telegram_chat_id": plan.notifications.telegram_chat_id,
+                    "dingtalk_webhook": plan.notifications.dingtalk_webhook,
+                    "generic_webhook": args.webhook or plan.notifications.generic_webhook,
+                    "events": list(plan.notifications.events),
+                    "timeout_sec": plan.notifications.timeout_sec,
+                },
+                use_env=True,
+            )
+            notifier = Notifier(ncfg, on_log=lambda m: print(m, file=sys.stderr)) if ncfg.has_any_channel() else None
+
             summary = runner.run_plan(
                 plan,
                 resume_from=args.resume,
                 thread_id=args.thread_id,
                 state_dir=args.state_dir,
+                night_mode=nm,
+                notifier=notifier,
             )
             payload = {
                 "run_id": summary.run_id,
@@ -321,8 +446,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "failed_steps": summary.failed_steps,
                 "total_steps": summary.total_steps,
                 "thread_id": summary.thread_id,
+                "git_branch": summary.git_branch,
+                "quota_waits_count": summary.quota_waits_count,
+                "pause_reason": summary.pause_reason,
                 "checkpoint_path": str(summary.checkpoint_path),
                 "report_path": str(summary.report_path),
+                "morning_report_path": str(summary.morning_report_path) if summary.morning_report_path else None,
             }
             if args.as_json:
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -331,8 +460,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"Run {summary.run_id}: {summary.status} "
                     f"({summary.passed_steps}/{summary.total_steps} passed)"
                 )
+                if summary.git_branch:
+                    print(f"Git Branch: {summary.git_branch}")
+                if summary.pause_reason:
+                    print(f"Reason:     {summary.pause_reason}")
                 print(f"Checkpoint: {summary.checkpoint_path}")
                 print(f"Report:     {summary.report_path}")
+                if summary.morning_report_path:
+                    print(f"Morning:    {summary.morning_report_path}")
             return 0 if summary.status == "completed" else 1
 
         if args.command == "iterate":

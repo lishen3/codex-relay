@@ -4,7 +4,7 @@
 
 **Codex Relay — 让 Codex 接着干活，你先去睡觉。**
 
-睡前把多阶段任务安排好，`codex-relay` 会直接驱动你屏幕上的 Codex 桌面端按顺序执行、自动跑测试检查结果、出错自动返工；遇到无法解决或归属不明的问题自动暂停，醒来直接查看完整的执行与验收报告。
+睡前把多阶段任务安排好，`codex-relay` 会直接驱动你屏幕上的 Codex 桌面端按顺序执行、自动跑测试检查结果、出错自动返工；**半夜撞额度上限自动保存进度、按官方重置时间戳休眠并在恢复后自动续跑**；遇到人工审批弹窗或异常立即暂停并推送飞书/微信通知，醒来直接查看晨间验收报告。
 
 > 底层定位：面向 Codex 桌面端的**实时可见接力与自主迭代编排器**——支持无障碍树实时可见输入、底层 `~/.codex/sessions/*.jsonl` 强轮次绑定判停、断点指纹续跑，以及总控 AI（如 Antigravity）驱动的客观取证、独立裁判终验收与多轮再规划闭环。
 
@@ -35,6 +35,10 @@ flowchart LR
 ## 核心特性
 
 - **实时可见接管，零刷新、零写锁冲突**：通过 [`cua-driver`](https://cua.ai/docs/cua-driver) 识别 Codex 桌面端窗口与无障碍树输入框（支持长对话自动扩超时重试），采用剪贴板无损粘贴，全程在 Codex 桌面端实时可见。
+- **v0.5.0 无人值守三大核心能力（额度自动续跑 + 夜间托管 + 手机通知）**：
+  - **额度恢复后自动续跑**：直接解析 Codex 原生 `token_count.rate_limits.resets_at` 精确重置时间戳（辅以 UI/文本时间解析与退避兜底），撞限额自动进入 `waiting_quota` 休眠、零对话污染，恢复后无缝续跑（支持 `codex-relay quota` 与 MCP `relay_quota` 一键查余量）；
+  - **真正的夜间托管模式（`night_mode`）**：支持 `stop_at` 跨午夜截止时间、`max_runtime_hours`、`max_quota_wait_hours`；检测到当前在 `main`/`master` 时**自动新建并切到 `codex-relay/night-*` 安全托管分支**；实时监测桌面端审批弹窗（`Approve`/`允许`），遇高危授权立即暂停；结束自动生成 `morning_report.md` 晨间验收报告（示例见 [examples/night_mode_plan.yaml](examples/night_mode_plan.yaml)）；
+  - **零依赖手机通知推送**：内置 **飞书机器人卡片（支持签名）**、**企业微信机器人 Markdown**、**个人微信（Server酱）**、Telegram、钉钉与通用 Webhook，额度等待、审批暂停、失败早停、晨间完工直推手机（支持 `codex-relay notify-test` 一键测通）。
 - **底层事件流精准判停与强轮次绑定（v0.4.1 加固）**：发送前对已知会话建立全量基线快照，发送后必须确认本轮新 `task_started` 并只接受对应 `turn_id` 的完成/中止事件；多会话并行时结合工作目录与提示词指纹隔离，归属不明时自动返回 `ambiguous` 暂停接力，杜绝旧任务结束或串台误判。
 - **单步验收 + 自动返工 + 无效循环早停**：每一步可配置本地 `verify_cmd`，失败自动截取报错回传给 Codex 修复；连续出现相同报错且工作区无实质代码变更时提前早停，避免白烧额度。
 - **三权分立终验收与硬闸门（v0.4.0 / v0.4.1）**：
@@ -90,12 +94,22 @@ codex-relay sessions --limit 10
 codex-relay send "请检查 tests/ 目录下的测试并汇报当前测试通过情况，不要修改代码。"
 ```
 
-### 5. 运行多阶段 YAML 接力计划（带本地验收与自动返工）
+### 5. 运行多阶段 YAML 接力计划（支持夜间托管 + 额度自动续跑 + 飞书/微信推送）
 
-参考 [examples/sample_plan.yaml](examples/sample_plan.yaml) 编写你的分步计划，然后执行：
+参考 [examples/sample_plan.yaml](examples/sample_plan.yaml) 或夜间托管模板 [examples/night_mode_plan.yaml](examples/night_mode_plan.yaml) 编写分步计划，然后执行：
 
 ```bash
+# 普通运行
 codex-relay run examples/sample_plan.yaml
+
+# 夜间托管模式（自动切托管分支、到 08:00 收尾、撞额度自动等待续跑、推送飞书/微信）
+codex-relay run examples/night_mode_plan.yaml --night-mode --stop-at 08:00 --max-hours 8
+
+# 查看当前本机 Codex 额度占用与精确重置时间
+codex-relay quota
+
+# 测试飞书 / 企业微信 / 个人微信通知是否通畅（推荐通过环境变量设置密钥）
+codex-relay notify-test
 ```
 
 若中途中断，可使用生成的 Checkpoint 断点续跑：
@@ -119,12 +133,13 @@ codex-relay run examples/sample_plan.yaml --resume .codex-relay/relay_YYYYMMDDTH
 }
 ```
 
-暴露工具（共 10 个）：
-- **基础实时接力**：
+暴露工具（共 11 个）：
+- **基础实时接力与无人值守**：
   - `relay_doctor`：检查桌面驱动（`linux-cua` / `windows-cua`）与 Codex 窗口状态
   - `relay_list_sessions`：列出本地 Codex 会话
+  - `relay_quota`：读取本机 Codex 最新额度占用率与精确重置时间戳
   - `relay_send_and_wait`：实时向桌面端发送一条提示词并等待 `task_complete`
-  - `relay_run_plan`：按 YAML/JSON 计划执行多阶段接力与验收
+  - `relay_run_plan`：按 YAML/JSON 计划执行多阶段接力、夜间托管、额度自动续跑与手机通知
   - `relay_status`：查询 Checkpoint 运行状态
 - **v0.4.0 三权分立终验收与多轮再规划闭环**：
   - `relay_iteration_init`：初始化多轮迭代会话（设定结构化用户视角验收清单、`require_fresh_judge`、`target_score`、`max_rounds` 与停滞护栏）

@@ -4,7 +4,7 @@ English | [简体中文](README.md) · **[Linux Guide](docs/LINUX.md)** | **[Win
 
 **Codex Relay — Let Codex keep working while you get some sleep.**
 
-Queue your multi-step tasks before bed: `codex-relay` drives your live Codex Desktop window step by step, runs local verification tests, automatically feeds errors back for rework, pauses cleanly when stuck or ambiguous, and leaves a full execution & acceptance report ready in the morning.
+Queue your multi-step tasks before bed: `codex-relay` drives your live Codex Desktop window step by step, runs local verification tests, automatically feeds errors back for rework, **sleeps until native Codex quota reset timestamps and auto-resumes**, pauses immediately on approval prompts with mobile notifications (Feishu / WeCom / WeChat / Telegram / Webhook), and leaves a morning briefing ready when you wake up.
 
 > Under the hood: a **real-time visible desktop relay & autonomous review/re-plan orchestrator** for Codex Desktop — featuring strict turn/session binding over `~/.codex/sessions/*.jsonl`, fingerprinted checkpoint resume, stagnant-rework early stopping, objective audit bundles, and fresh ephemeral judge acceptance guardrails.
 
@@ -42,7 +42,11 @@ flowchart LR
   - **Objective Audit + Visual Artifacts** (`codex-relay audit` / `relay_audit_run`): captures `git diff`, local checks, checkpoint summary, plus attached screenshots/FPS logs (`evidence_artifacts`).
   - **Zero-Bias Fresh Ephemeral Judge** (`relay_prepare_judge_brief` / `codex-relay judge-brief`): strips developer logs and self-reports, runs Phase A blind discovery + Phase B rubric judging + Phase C prior failed-item check (preventing aesthetic oscillation), and enforces non-reuse of `judge_session_id` across rounds (6 guardrails total).
   - **Bundled Antigravity Skill**: install [skills/codex-relay-autoloop/SKILL.md](skills/codex-relay-autoloop/SKILL.md) into `~/.gemini/config/skills/codex-relay-autoloop/SKILL.md` so Antigravity automatically spawns and destroys a fresh independent judge subagent for every acceptance round.
-- **CLI + Zero-dependency stdio MCP Server** (10 tools total).
+- **v0.5.0 Unattended Overnight Suite (`night_mode` + Quota Auto-Resume + Mobile Notifications)**:
+  - **Quota Reset Auto-Resume**: Reads native Codex `token_count.rate_limits.resets_at` timestamps (with UI/text fallback), persists `waiting_quota` state, sleeps without polluting chat history, and resumes automatically after reset (`codex-relay quota` / MCP `relay_quota`).
+  - **Night Mode Guardrails**: Enforces overnight `stop_at` / `max_runtime_hours` deadlines, auto-branches off protected `main`/`master` into `codex-relay/night-*`, pauses immediately when Codex Desktop displays an approval prompt, and generates `morning_report.md` (see [examples/night_mode_plan.yaml](examples/night_mode_plan.yaml)).
+  - **Zero-Dependency Mobile Notifications**: Built-in Feishu Interactive cards, WeCom Markdown, ServerChan (WeChat), Telegram, DingTalk, and generic webhooks (`codex-relay notify-test`).
+- **CLI + Zero-dependency stdio MCP Server** (11 tools total).
 
 ## Platform Editions (Dedicated Linux & Windows Drivers)
 

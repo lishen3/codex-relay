@@ -52,10 +52,18 @@ class CheckpointState:
     driver_name: str
     thread_id: str | None = None
     rollout_path: str | None = None
-    status: str = "running"  # running | completed | failed | aborted
+    status: str = "running"  # running | completed | failed | aborted | waiting_quota | paused_approval | paused_quota | paused_ambiguous | stopped_deadline
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
     steps: dict[str, StepRecord] = field(default_factory=dict)
+    night_mode_enabled: bool = False
+    pause_reason: str | None = None
+    git_branch: str | None = None
+    git_base_branch: str | None = None
+    git_base_commit: str | None = None
+    morning_report_path: str | None = None
+    last_quota: dict[str, Any] | None = None
+    quota_waits: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +76,14 @@ class CheckpointState:
             "status": self.status,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "night_mode_enabled": self.night_mode_enabled,
+            "pause_reason": self.pause_reason,
+            "git_branch": self.git_branch,
+            "git_base_branch": self.git_base_branch,
+            "git_base_commit": self.git_base_commit,
+            "morning_report_path": self.morning_report_path,
+            "last_quota": self.last_quota,
+            "quota_waits": list(self.quota_waits),
             "steps": {sid: asdict(rec) for sid, rec in self.steps.items()},
         }
 
@@ -101,6 +117,14 @@ class CheckpointState:
             created_at=str(data.get("created_at", utc_now_iso())),
             updated_at=str(data.get("updated_at", utc_now_iso())),
             steps=steps,
+            night_mode_enabled=bool(data.get("night_mode_enabled", False)),
+            pause_reason=data.get("pause_reason"),
+            git_branch=data.get("git_branch"),
+            git_base_branch=data.get("git_base_branch"),
+            git_base_commit=data.get("git_base_commit"),
+            morning_report_path=data.get("morning_report_path"),
+            last_quota=data.get("last_quota") if isinstance(data.get("last_quota"), dict) else None,
+            quota_waits=list(data.get("quota_waits") or []),
         )
 
 

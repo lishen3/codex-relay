@@ -32,6 +32,18 @@ class DriverHealth:
     details: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class UiState:
+    """Structured live UI state sampled from Codex Desktop."""
+
+    busy: bool | None = None
+    locked_reason: str | None = None
+    approval_pending: bool = False
+    approval_excerpt: str = ""
+    quota_limited: bool = False
+    quota_hint_text: str = ""
+
+
 class RelayDriver(ABC):
     """Unified interface for sending prompts into a visible Codex desktop window."""
 
@@ -52,6 +64,10 @@ class RelayDriver(ABC):
     def is_busy(self, *, title_hint: str | None = None) -> bool | None:
         """Optional UI-level hint: True if Stop button is visible, False if idle, None if unknown."""
         return None
+
+    def inspect_ui_state(self, *, title_hint: str | None = None) -> UiState:
+        """Sample live UI state (busy, lock banner, approval prompt, quota banner)."""
+        return UiState(busy=self.is_busy(title_hint=title_hint))
 
     def close(self) -> None:
         """Release any managed child process or handle."""

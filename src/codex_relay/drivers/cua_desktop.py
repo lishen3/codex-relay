@@ -12,7 +12,7 @@ import time
 from typing import Any, Sequence
 
 from codex_relay.config import RelayConfig
-from codex_relay.drivers.base import DriverError, DriverHealth, RelayDriver, WindowTarget
+from codex_relay.drivers.base import DriverError, DriverHealth, RelayDriver, UiState, WindowTarget
 
 
 class _CuaMcpBridge:
@@ -256,24 +256,108 @@ def _select_input_element(
     return scored[0][1]
 
 
-def _detect_stop_or_lock_state(elements: list[dict[str, Any]]) -> tuple[bool, str | None]:
-    """Check if the Codex UI currently shows a Stop button (busy) or an external lock banner."""
+_APPROVAL_POSITIVE_LABELS = {
+    "approve",
+    "approve once",
+    "approve always",
+    "allow",
+    "allow once",
+    "allow always",
+    "run command",
+    "批准",
+    "允许",
+    "仅本次允许",
+    "始终允许",
+    "同意",
+}
+_APPROVAL_NEGATIVE_LABELS = {
+    "deny",
+    "decline",
+    "reject",
+    "拒绝",
+    "不允许",
+}
+_APPROVAL_PHRASES = (
+    "approve this command",
+    "approval required",
+    "waiting for approval",
+    "permission to run",
+    "需要你的批准",
+    "需要人工确认",
+    "请求执行权限",
+)
+_UI_QUOTA_PHRASES = (
+    "usage limit",
+    "hit your limit",
+    "reached your limit",
+    "reached the usage limit",
+    "rate limit",
+    "额度已用完",
+    "额度不足",
+    "达到使用上限",
+    "超出限额",
+)
+
+
+def _detect_ui_state(elements: list[dict[str, Any]]) -> UiState:
+    """Inspect UIA / AT-SPI elements for busy Stop button, external lock, approval prompts, and quota banners."""
     busy = False
     locked_reason: str | None = None
+    saw_approve_btn = False
+    saw_deny_btn = False
+    approval_excerpt = ""
+    quota_limited = False
+    quota_hint_text = ""
+
     for el in elements:
         if not isinstance(el, dict):
             continue
         role = str(el.get("role") or "").lower()
         label = str(el.get("label") or "").strip()
         low = label.lower()
+        if not label:
+            continue
+
         if "button" in role:
             if low in {"stop", "stop generating", "停止", "停止生成"} or low.startswith("stop "):
                 busy = True
             if low in {"重试", "retry"}:
                 locked_reason = "Session appears locked by another app (Retry button visible in Codex Desktop)."
+            if low in _APPROVAL_POSITIVE_LABELS:
+                saw_approve_btn = True
+                if not approval_excerpt:
+                    approval_excerpt = label
+            if low in _APPROVAL_NEGATIVE_LABELS:
+                saw_deny_btn = True
+
         if "已在另一个应用中打开" in label or "open in another app" in low:
             locked_reason = "Session is currently locked by another application in Codex Desktop."
-    return busy, locked_reason
+
+        if any(p in low for p in _APPROVAL_PHRASES):
+            approval_excerpt = label[:200]
+            saw_approve_btn = True
+            saw_deny_btn = True
+
+        if any(p in low for p in _UI_QUOTA_PHRASES):
+            quota_limited = True
+            if len(label) > len(quota_hint_text):
+                quota_hint_text = label[:300]
+
+    approval_pending = saw_approve_btn and saw_deny_btn
+    return UiState(
+        busy=busy,
+        locked_reason=locked_reason,
+        approval_pending=approval_pending,
+        approval_excerpt=approval_excerpt if approval_pending else "",
+        quota_limited=quota_limited,
+        quota_hint_text=quota_hint_text,
+    )
+
+
+def _detect_stop_or_lock_state(elements: list[dict[str, Any]]) -> tuple[bool, str | None]:
+    """Check if the Codex UI currently shows a Stop button (busy) or an external lock banner."""
+    st = _detect_ui_state(elements)
+    return bool(st.busy), st.locked_reason
 
 
 class CuaDesktopDriver(RelayDriver):
@@ -294,12 +378,12 @@ class CuaDesktopDriver(RelayDriver):
     )
     composer_query_passes: tuple[tuple[str, int, int], ...] = (
         (
-            "entry|edit|textbox|text|button|停止|stop|重试|retry|已在另一个应用中打开|open in another",
+            "entry|edit|textbox|text|button|停止|stop|重试|retry|已在另一个应用中打开|open in another|approve|allow|deny|批准|允许|拒绝|limit|额度",
             8000,
             5000,
         ),
         (
-            "entry|edit|textbox|document|停止|stop|重试|retry|已在另一个应用中打开|open in another",
+            "entry|edit|textbox|document|停止|stop|重试|retry|已在另一个应用中打开|open in another|approve|allow|deny|批准|允许|拒绝|limit|额度",
             20000,
             10000,
         ),
@@ -415,14 +499,16 @@ class CuaDesktopDriver(RelayDriver):
                 continue
         return elements
 
-    def is_busy(self, *, title_hint: str | None = None) -> bool | None:
+    def inspect_ui_state(self, *, title_hint: str | None = None) -> UiState:
         try:
             window = self.find_window(title_hint=title_hint)
             elements = self._read_composer_elements(window)
-            busy, _ = _detect_stop_or_lock_state(elements)
-            return busy
+            return _detect_ui_state(elements)
         except DriverError:
-            return None
+            return UiState(busy=None)
+
+    def is_busy(self, *, title_hint: str | None = None) -> bool | None:
+        return self.inspect_ui_state(title_hint=title_hint).busy
 
     def send_prompt(self, prompt: str, *, title_hint: str | None = None) -> WindowTarget:
         clean_prompt = prompt.strip()
