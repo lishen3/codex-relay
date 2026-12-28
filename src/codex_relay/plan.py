@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,25 @@ class PlanStep:
     def display_title(self) -> str:
         return self.title or self.id
 
+    def fingerprint(self, *, plan_cwd: str | None = None, upstream_fingerprint: str = "") -> str:
+        """Compute a deterministic content + dependency fingerprint for safe checkpoint resume."""
+        effective_cwd = self.verify_cwd or plan_cwd or ""
+        if effective_cwd:
+            try:
+                effective_cwd = str(Path(effective_cwd).expanduser().resolve())
+            except OSError:
+                effective_cwd = str(effective_cwd).strip()
+        payload = {
+            "id": self.id,
+            "prompt": self.prompt,
+            "verify_cmd": self.verify_cmd or "",
+            "verify_cwd": effective_cwd,
+            "require_reply_contains": list(self.require_reply_contains),
+            "upstream": upstream_fingerprint,
+        }
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
 
 @dataclass
 class RelayPlan:
@@ -51,6 +71,16 @@ class RelayPlan:
     window_title_hint: str | None = None
     max_consecutive_failures: int = 2
     source_path: Path | None = None
+
+    def step_fingerprints(self) -> dict[str, str]:
+        """Compute ordered chained fingerprints so upstream edits invalidate downstream steps."""
+        fps: dict[str, str] = {}
+        prev = ""
+        for step in self.steps:
+            fp = step.fingerprint(plan_cwd=self.cwd, upstream_fingerprint=prev)
+            fps[step.id] = fp
+            prev = fp
+        return fps
 
 
 def load_plan(path: str | Path) -> RelayPlan:

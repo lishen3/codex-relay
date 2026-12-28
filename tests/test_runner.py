@@ -117,3 +117,71 @@ def test_runner_enforces_required_reply_markers(tmp_path: Path) -> None:
     summary = runner.run_plan(plan)
     assert summary.status == "completed"
     assert len(driver.sent_prompts) == 2
+
+
+def test_runner_resume_invalidates_modified_step_and_downstream_steps(tmp_path: Path) -> None:
+    """Editing step-01 prompt/verify_cmd while keeping its ID must re-run step-01 and downstream steps."""
+    codex_home = tmp_path / ".codex"
+    tid = "dddddddd-eeee-ffff-0000-111111111111"
+    rollout = codex_home / "sessions" / "2026" / "12" / "28" / f"rollout-2026-12-28T12-00-00-{tid}.jsonl"
+
+    driver = MockDesktopDriver(rollout, thread_id=tid, cwd=tmp_path, delay_sec=0.02)
+    watcher = RolloutWatcher(codex_home)
+    runner = RelayRunner(driver, watcher, _make_config(codex_home, tmp_path / "state"))
+
+    plan_v1 = RelayPlan(
+        name="fingerprint-resume",
+        cwd=str(tmp_path),
+        steps=[
+            PlanStep(id="step-01", prompt="Fix login flow"),
+            PlanStep(id="step-02", prompt="Run final summary"),
+        ],
+    )
+    first = runner.run_plan(plan_v1)
+    assert first.status == "completed"
+    assert len(driver.sent_prompts) == 2
+
+    # Same IDs, but step-01 changed from login to payment -> both step-01 and dependent step-02 must re-run.
+    plan_v2 = RelayPlan(
+        name="fingerprint-resume",
+        cwd=str(tmp_path),
+        steps=[
+            PlanStep(id="step-01", prompt="Fix payment checkout flow"),
+            PlanStep(id="step-02", prompt="Run final summary"),
+        ],
+    )
+    resumed = runner.run_plan(plan_v2, resume_from=first.checkpoint_path)
+    assert resumed.status == "completed"
+    assert len(driver.sent_prompts) == 4
+    assert driver.sent_prompts[2] == "Fix payment checkout flow"
+    assert driver.sent_prompts[3] == "Run final summary"
+
+
+def test_runner_stops_early_on_stagnant_identical_rework_loop(tmp_path: Path) -> None:
+    """Repeated identical verification failures with no code progress should halt retries early."""
+    codex_home = tmp_path / ".codex"
+    tid = "eeeeeeee-ffff-0000-1111-222222222222"
+    rollout = codex_home / "sessions" / "2026" / "12" / "28" / f"rollout-2026-12-28T12-00-00-{tid}.jsonl"
+
+    driver = MockDesktopDriver(rollout, thread_id=tid, cwd=tmp_path, delay_sec=0.02)
+    watcher = RolloutWatcher(codex_home)
+    runner = RelayRunner(driver, watcher, _make_config(codex_home, tmp_path / "state"))
+
+    always_same_err = f'"{sys.executable}" -c "import sys; print(\'AssertionError: stuck on line 42\', file=sys.stderr); sys.exit(1)"'
+    plan = RelayPlan(
+        name="stagnant-rework-test",
+        cwd=str(tmp_path),
+        steps=[
+            PlanStep(
+                id="step-1",
+                prompt="Fix broken assertion",
+                verify_cmd=always_same_err,
+                max_retries=3,  # Would normally run 4 attempts without stagnation detection
+            )
+        ],
+    )
+    summary = runner.run_plan(plan)
+    assert summary.status == "failed"
+    assert len(driver.sent_prompts) == 2
+    last_att = summary.state.steps["step-1"].attempts[-1]
+    assert last_att.error and "stagnant_rework" in last_att.error

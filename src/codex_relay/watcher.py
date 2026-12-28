@@ -39,13 +39,16 @@ class RolloutBaseline:
     known_rollout_mtimes: dict[str, float]
     captured_at: float
     known_rollout_sizes: dict[str, int] = field(default_factory=dict)
+    known_rollout_offsets: dict[str, int] = field(default_factory=dict)
+    known_started_turn_ids_by_path: dict[str, frozenset[str]] = field(default_factory=dict)
+    known_completed_turn_ids_by_path: dict[str, frozenset[str]] = field(default_factory=dict)
 
 
 @dataclass
 class TurnOutcome:
     """Structured outcome parsed from Codex rollout JSONL turn lifecycle events."""
 
-    status: str  # "completed" | "aborted" | "timeout"
+    status: str  # "completed" | "aborted" | "timeout" | "ambiguous"
     thread_id: str | None = None
     rollout_path: Path | None = None
     turn_id: str | None = None
@@ -58,6 +61,27 @@ class TurnOutcome:
     events_observed: int = 0
     elapsed_wall_sec: float = 0.0
     raw_event: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class _CandidateTracker:
+    """Per-rollout incremental event state tracked during wait_for_turn_completion."""
+
+    path: Path
+    offset: int
+    seen_started_turn_ids: frozenset[str]
+    seen_completed_turn_ids: frozenset[str]
+    thread_id: str | None = None
+    cwd: str | None = None
+    active_turn_id: str | None = None
+    started_at: str | None = None
+    matched_prompt: bool | None = None  # None=unseen, True=matched, False=explicitly mismatched
+    tool_calls: int = 0
+    events_observed: int = 0
+    last_assistant_text: str = ""
+    terminal_status: str | None = None  # "completed" | "aborted"
+    terminal_event: dict[str, Any] = field(default_factory=dict)
+    terminal_payload: dict[str, Any] = field(default_factory=dict)
 
 
 def extract_thread_id_from_path(path: Path) -> str | None:
@@ -197,6 +221,11 @@ class RolloutWatcher:
         """Capture current rollout file offsets and existing turn IDs before sending a prompt."""
         known_mtimes: dict[str, float] = {}
         known_sizes: dict[str, int] = {}
+        known_offsets: dict[str, int] = {}
+        started_by_path: dict[str, frozenset[str]] = {}
+        completed_by_path: dict[str, frozenset[str]] = {}
+        all_paths: list[tuple[float, Path]] = []
+
         if self.sessions_dir.is_dir():
             for path in self.sessions_dir.rglob("rollout-*.jsonl"):
                 try:
@@ -204,6 +233,8 @@ class RolloutWatcher:
                     key = str(path)
                     known_mtimes[key] = st.st_mtime
                     known_sizes[key] = st.st_size
+                    known_offsets[key] = st.st_size
+                    all_paths.append((st.st_mtime, path))
                 except OSError:
                     continue
 
@@ -213,13 +244,21 @@ class RolloutWatcher:
             latest_str = max(known_mtimes, key=known_mtimes.get)  # type: ignore[arg-type]
             target_path = Path(latest_str)
 
-        started_ids: set[str] = set()
-        completed_ids: set[str] = set()
-        offset = 0
-        resolved_tid = thread_id
+        # Scan turn history for the target rollout (and recent rollouts when unbound) so
+        # stale in-flight turns from any session can never be mistaken for the newly dispatched turn.
+        paths_to_scan: list[Path] = []
         if target_path is not None and target_path.is_file():
-            events, offset = parse_rollout_events(target_path, 0)
-            resolved_tid = resolved_tid or extract_thread_id_from_path(target_path)
+            paths_to_scan.append(target_path)
+        if not thread_id:
+            all_paths.sort(key=lambda item: item[0], reverse=True)
+            for _, p in all_paths[:50]:
+                if p not in paths_to_scan and p.is_file():
+                    paths_to_scan.append(p)
+
+        for scan_path in paths_to_scan:
+            events, parsed_offset = parse_rollout_events(scan_path, 0)
+            s_ids: set[str] = set()
+            c_ids: set[str] = set()
             for ev in events:
                 if ev.get("type") != "event_msg":
                     continue
@@ -229,40 +268,47 @@ class RolloutWatcher:
                 sub = payload.get("type")
                 turn_id = payload.get("turn_id")
                 if sub == "task_started" and isinstance(turn_id, str):
-                    started_ids.add(turn_id)
+                    s_ids.add(turn_id)
                 elif sub in ("task_complete", "turn_aborted") and isinstance(turn_id, str):
-                    completed_ids.add(turn_id)
+                    c_ids.add(turn_id)
+            key = str(scan_path)
+            known_offsets[key] = parsed_offset
+            started_by_path[key] = frozenset(s_ids)
+            completed_by_path[key] = frozenset(c_ids)
+
+        target_key = str(target_path) if target_path is not None else ""
+        started_ids = started_by_path.get(target_key, frozenset())
+        completed_ids = completed_by_path.get(target_key, frozenset())
+        offset = known_offsets.get(target_key, 0) if target_path is not None else 0
+        resolved_tid = thread_id or (extract_thread_id_from_path(target_path) if target_path is not None else None)
 
         return RolloutBaseline(
             rollout_path=target_path,
             thread_id=resolved_tid,
             file_offset=offset,
-            seen_started_turn_ids=frozenset(started_ids),
-            seen_completed_turn_ids=frozenset(completed_ids),
+            seen_started_turn_ids=started_ids,
+            seen_completed_turn_ids=completed_ids,
             known_rollout_mtimes=known_mtimes,
             captured_at=time.monotonic(),
             known_rollout_sizes=known_sizes,
+            known_rollout_offsets=known_offsets,
+            known_started_turn_ids_by_path=started_by_path,
+            known_completed_turn_ids_by_path=completed_by_path,
         )
 
-    def _detect_active_rollout(
+    def _discover_candidate_rollouts(
         self,
         baseline: RolloutBaseline,
         explicit_thread_id: str | None,
-    ) -> tuple[Path | None, int]:
+    ) -> list[Path]:
         if explicit_thread_id:
             found = self.find_rollout_for_thread(explicit_thread_id)
-            if found is not None:
-                if baseline.rollout_path and found == baseline.rollout_path:
-                    return found, baseline.file_offset
-                return found, baseline.known_rollout_sizes.get(str(found), 0)
-            return None, 0
+            return [found] if found is not None else []
 
         if not self.sessions_dir.is_dir():
-            return baseline.rollout_path, baseline.file_offset
+            return [baseline.rollout_path] if baseline.rollout_path and baseline.rollout_path.is_file() else []
 
-        # Check for a brand new rollout file created after baseline (e.g., new chat in Codex Desktop).
-        newest_new: tuple[float, Path] | None = None
-        newest_modified: tuple[float, Path] | None = None
+        candidates: list[Path] = []
         for path in self.sessions_dir.rglob("rollout-*.jsonl"):
             try:
                 st = path.stat()
@@ -273,27 +319,173 @@ class RolloutWatcher:
             key = str(path)
             prev_mtime = baseline.known_rollout_mtimes.get(key)
             prev_size = baseline.known_rollout_sizes.get(key)
+            prev_offset = baseline.known_rollout_offsets.get(key, prev_size or 0)
             if prev_mtime is None:
-                if newest_new is None or mtime > newest_new[0]:
-                    newest_new = (mtime, path)
-            elif mtime > prev_mtime + 1e-6 or (prev_size is not None and size > prev_size):
-                if newest_modified is None or mtime > newest_modified[0]:
-                    newest_modified = (mtime, path)
+                candidates.append(path)
+            elif size > prev_offset or mtime > prev_mtime + 1e-6 or (prev_size is not None and size > prev_size):
+                candidates.append(path)
+        return candidates
 
-        if newest_new is not None:
-            return newest_new[1], 0
-        if newest_modified is not None:
-            path = newest_modified[1]
-            if baseline.rollout_path and path == baseline.rollout_path:
-                return path, baseline.file_offset
-            return path, baseline.known_rollout_sizes.get(str(path), 0)
-        return baseline.rollout_path, baseline.file_offset
+    def _make_tracker(self, path: Path, baseline: RolloutBaseline) -> _CandidateTracker:
+        key = str(path)
+        if key in baseline.known_rollout_offsets:
+            start_offset = baseline.known_rollout_offsets[key]
+        elif baseline.rollout_path and path == baseline.rollout_path:
+            start_offset = baseline.file_offset
+        elif key in baseline.known_rollout_sizes:
+            start_offset = baseline.known_rollout_sizes[key]
+        else:
+            start_offset = 0
+
+        if key in baseline.known_started_turn_ids_by_path:
+            seen_started = baseline.known_started_turn_ids_by_path[key]
+        elif baseline.rollout_path and path == baseline.rollout_path:
+            seen_started = baseline.seen_started_turn_ids
+        else:
+            seen_started = frozenset()
+
+        if key in baseline.known_completed_turn_ids_by_path:
+            seen_completed = baseline.known_completed_turn_ids_by_path[key]
+        elif baseline.rollout_path and path == baseline.rollout_path:
+            seen_completed = baseline.seen_completed_turn_ids
+        else:
+            seen_completed = frozenset()
+
+        meta_tid, meta_cwd = self._read_session_meta(path)
+        return _CandidateTracker(
+            path=path,
+            offset=start_offset,
+            seen_started_turn_ids=seen_started,
+            seen_completed_turn_ids=seen_completed,
+            thread_id=extract_thread_id_from_path(path) or meta_tid,
+            cwd=meta_cwd,
+        )
+
+    def _consume_tracker_events(
+        self,
+        tracker: _CandidateTracker,
+        *,
+        norm_prompt_hint: str,
+        on_event: Callable[[dict[str, Any]], None] | None,
+    ) -> None:
+        if not tracker.path.is_file():
+            return
+        events, next_offset = parse_rollout_events(tracker.path, tracker.offset)
+        tracker.offset = next_offset
+        for ev in events:
+            tracker.events_observed += 1
+            if on_event is not None:
+                on_event(ev)
+
+            ev_type = ev.get("type")
+            payload = ev.get("payload")
+            if not isinstance(payload, dict):
+                continue
+
+            if ev_type == "session_meta":
+                meta_id = payload.get("id")
+                meta_cwd = payload.get("cwd")
+                if isinstance(meta_id, str) and meta_id and not tracker.thread_id:
+                    tracker.thread_id = meta_id
+                if isinstance(meta_cwd, str) and meta_cwd and not tracker.cwd:
+                    tracker.cwd = meta_cwd
+                continue
+
+            if ev_type == "response_item":
+                sub = payload.get("type")
+                if sub in ("custom_tool_call", "function_call"):
+                    if tracker.active_turn_id is not None:
+                        tracker.tool_calls += 1
+                elif sub == "message":
+                    role = payload.get("role")
+                    text = _extract_message_text(payload)
+                    if role == "assistant" and text and tracker.active_turn_id is not None:
+                        tracker.last_assistant_text = text
+                    elif role == "user" and text and norm_prompt_hint:
+                        _update_prompt_match(tracker, text, norm_prompt_hint)
+                continue
+
+            if ev_type != "event_msg":
+                continue
+
+            sub = payload.get("type")
+            if sub == "user_message" and norm_prompt_hint:
+                msg_text = payload.get("message") or payload.get("text")
+                if isinstance(msg_text, str) and msg_text.strip():
+                    _update_prompt_match(tracker, msg_text, norm_prompt_hint)
+                continue
+
+            ev_turn = payload.get("turn_id")
+            if sub == "task_started" and isinstance(ev_turn, str):
+                if ev_turn not in tracker.seen_started_turn_ids and tracker.active_turn_id is None:
+                    tracker.active_turn_id = ev_turn
+                    tracker.started_at = str(ev.get("timestamp") or payload.get("started_at") or "")
+            elif sub in ("task_complete", "turn_aborted"):
+                # Strict turn binding: NEVER accept completion/abort unless we observed a new
+                # task_started for this turn and the turn_id matches the active turn.
+                if tracker.active_turn_id is None:
+                    continue
+                if isinstance(ev_turn, str) and ev_turn != tracker.active_turn_id:
+                    continue
+                if tracker.terminal_status is None:
+                    tracker.terminal_status = "completed" if sub == "task_complete" else "aborted"
+                    tracker.terminal_event = ev
+                    tracker.terminal_payload = payload
+
+    def _select_eligible_trackers(
+        self,
+        trackers: dict[str, _CandidateTracker],
+        *,
+        explicit_thread_id: str | None,
+        cwd_hint: str | None,
+        norm_prompt_hint: str,
+        strict_cwd: bool,
+    ) -> list[_CandidateTracker]:
+        started = [t for t in trackers.values() if t.active_turn_id is not None]
+        if not started:
+            return []
+        if explicit_thread_id:
+            return started
+
+        # 1. Prompt fingerprint filtering when available.
+        if norm_prompt_hint:
+            prompt_matched = [t for t in started if t.matched_prompt is True]
+            if prompt_matched:
+                started = prompt_matched
+            else:
+                started = [t for t in started if t.matched_prompt is not False]
+                if not started:
+                    return []
+
+        # 2. Working directory filtering when cwd_hint is provided.
+        if cwd_hint:
+            # Refresh cwd lazily from sqlite/meta if still unknown.
+            missing_cwd = [t for t in started if not t.cwd]
+            if missing_cwd:
+                db_info = self._read_sqlite_titles()
+                for t in missing_cwd:
+                    _, meta_cwd = self._read_session_meta(t.path)
+                    t.cwd = meta_cwd or (db_info.get(t.thread_id or "", (None, None))[0])
+
+            cwd_matched = [t for t in started if _cwd_matches(t.cwd, cwd_hint)]
+            if cwd_matched:
+                return cwd_matched
+            if strict_cwd:
+                return [t for t in started if t.cwd is None]
+            # Even when strict_cwd=False, never hijack an unrelated project's session
+            # unless its user prompt explicitly matched our dispatched prompt.
+            return [t for t in started if t.cwd is None or t.matched_prompt is True]
+
+        return started
 
     def wait_for_turn_completion(
         self,
         baseline: RolloutBaseline,
         *,
         thread_id: str | None = None,
+        cwd_hint: str | None = None,
+        prompt_hint: str | None = None,
+        strict_cwd: bool = False,
         timeout_sec: float = 1800.0,
         start_ack_timeout_sec: float = 45.0,
         poll_interval_sec: float = 1.0,
@@ -303,146 +495,171 @@ class RolloutWatcher:
     ) -> TurnOutcome:
         """Block until Codex emits task_complete or turn_aborted for the newly dispatched turn."""
         t0 = time.monotonic()
-        active_path: Path | None = None
-        offset = 0
-        active_turn_id: str | None = None
-        started_at: str | None = None
-        tool_calls = 0
-        events_observed = 0
-        last_assistant_text = ""
+        norm_prompt_hint = _normalize_prompt_snippet(prompt_hint)
+        trackers: dict[str, _CandidateTracker] = {}
+        locked_key: str | None = None
 
         while True:
             elapsed = time.monotonic() - t0
+            locked = trackers.get(locked_key) if locked_key else None
             if elapsed >= timeout_sec:
                 return TurnOutcome(
                     status="timeout",
-                    thread_id=extract_thread_id_from_path(active_path) if active_path else thread_id,
-                    rollout_path=active_path,
-                    turn_id=active_turn_id,
-                    started_at=started_at,
-                    last_agent_message=last_assistant_text,
-                    tool_calls_count=tool_calls,
-                    events_observed=events_observed,
+                    thread_id=(locked.thread_id if locked else thread_id),
+                    rollout_path=(locked.path if locked else None),
+                    turn_id=(locked.active_turn_id if locked else None),
+                    started_at=(locked.started_at if locked else None),
+                    last_agent_message=(locked.last_assistant_text if locked else ""),
+                    tool_calls_count=(locked.tool_calls if locked else 0),
+                    events_observed=(locked.events_observed if locked else 0),
                     elapsed_wall_sec=elapsed,
                 )
 
-            if active_path is None:
-                cand_path, cand_offset = self._detect_active_rollout(baseline, thread_id)
-                if cand_path is not None:
-                    # Only lock onto a candidate if it is new, explicitly targeted, or actually grew.
-                    if (
-                        thread_id
-                        or str(cand_path) not in baseline.known_rollout_mtimes
-                        or (cand_path.is_file() and cand_path.stat().st_size > cand_offset)
-                    ):
-                        active_path = cand_path
-                        offset = cand_offset
+            for cand_path in self._discover_candidate_rollouts(baseline, thread_id):
+                key = str(cand_path)
+                if key not in trackers:
+                    trackers[key] = self._make_tracker(cand_path, baseline)
 
-            if active_path is not None and active_path.is_file():
-                events, offset = parse_rollout_events(active_path, offset)
-                for ev in events:
-                    events_observed += 1
-                    if on_event is not None:
-                        on_event(ev)
+            for tracker in trackers.values():
+                self._consume_tracker_events(
+                    tracker,
+                    norm_prompt_hint=norm_prompt_hint,
+                    on_event=on_event,
+                )
 
-                    ev_type = ev.get("type")
-                    payload = ev.get("payload")
-                    if not isinstance(payload, dict):
-                        continue
+            eligible = self._select_eligible_trackers(
+                trackers,
+                explicit_thread_id=thread_id,
+                cwd_hint=cwd_hint,
+                norm_prompt_hint=norm_prompt_hint,
+                strict_cwd=strict_cwd,
+            )
 
-                    if ev_type == "response_item":
-                        sub = payload.get("type")
-                        if sub in ("custom_tool_call", "function_call"):
-                            tool_calls += 1
-                        elif sub == "message" and payload.get("role") == "assistant":
-                            text = _extract_message_text(payload)
-                            if text:
-                                last_assistant_text = text
-                        continue
+            if not thread_id and len(eligible) > 1:
+                conflict_ids = ", ".join(
+                    f"{t.thread_id or t.path.name}(turn={t.active_turn_id})" for t in eligible
+                )
+                return TurnOutcome(
+                    status="ambiguous",
+                    thread_id=None,
+                    rollout_path=None,
+                    turn_id=None,
+                    abort_reason=(
+                        f"ambiguous_session: multiple Codex sessions started new turns concurrently "
+                        f"({conflict_ids}); specify thread_id or cwd to bind unambiguously"
+                    ),
+                    events_observed=sum(t.events_observed for t in eligible),
+                    elapsed_wall_sec=time.monotonic() - t0,
+                )
 
-                    if ev_type != "event_msg":
-                        continue
-
-                    sub = payload.get("type")
+            if len(eligible) == 1:
+                chosen = eligible[0]
+                locked_key = str(chosen.path)
+                if chosen.terminal_status == "completed":
+                    if post_complete_settle_sec > 0:
+                        time.sleep(post_complete_settle_sec)
+                    # Optional dual-signal confirmation via UI state when provided.
+                    if ui_busy_check is not None:
+                        settle_deadline = time.monotonic() + min(15.0, timeout_sec)
+                        while time.monotonic() < settle_deadline:
+                            busy = ui_busy_check()
+                            if busy is not True:
+                                break
+                            time.sleep(min(0.5, poll_interval_sec))
+                    payload = chosen.terminal_payload
+                    ev = chosen.terminal_event
                     ev_turn = payload.get("turn_id")
-                    if sub == "task_started" and isinstance(ev_turn, str):
-                        if ev_turn not in baseline.seen_started_turn_ids:
-                            active_turn_id = ev_turn
-                            started_at = str(ev.get("timestamp") or payload.get("started_at") or "")
-                    elif sub == "task_complete":
-                        is_new_turn = (
-                            (active_turn_id is not None and ev_turn == active_turn_id)
-                            or (
-                                isinstance(ev_turn, str)
-                                and ev_turn not in baseline.seen_completed_turn_ids
-                            )
-                            or (ev_turn is None and active_turn_id is not None)
-                        )
-                        if is_new_turn:
-                            if post_complete_settle_sec > 0:
-                                time.sleep(post_complete_settle_sec)
-                            # Optional dual-signal confirmation via UI state when provided.
-                            if ui_busy_check is not None:
-                                settle_deadline = time.monotonic() + min(15.0, timeout_sec)
-                                while time.monotonic() < settle_deadline:
-                                    busy = ui_busy_check()
-                                    if busy is not True:
-                                        break
-                                    time.sleep(min(0.5, poll_interval_sec))
-                            msg = payload.get("last_agent_message")
-                            final_msg = msg if isinstance(msg, str) and msg.strip() else last_assistant_text
-                            return TurnOutcome(
-                                status="completed",
-                                thread_id=extract_thread_id_from_path(active_path) or thread_id,
-                                rollout_path=active_path,
-                                turn_id=ev_turn if isinstance(ev_turn, str) else active_turn_id,
-                                started_at=started_at or str(payload.get("started_at") or ""),
-                                completed_at=str(ev.get("timestamp") or payload.get("completed_at") or ""),
-                                duration_ms=payload.get("duration_ms")
-                                if isinstance(payload.get("duration_ms"), int)
-                                else None,
-                                last_agent_message=final_msg,
-                                tool_calls_count=tool_calls,
-                                events_observed=events_observed,
-                                elapsed_wall_sec=time.monotonic() - t0,
-                                raw_event=ev,
-                            )
-                    elif sub == "turn_aborted":
-                        is_new_turn = (
-                            (active_turn_id is not None and (ev_turn is None or ev_turn == active_turn_id))
-                            or (
-                                isinstance(ev_turn, str)
-                                and ev_turn not in baseline.seen_completed_turn_ids
-                            )
-                        )
-                        if is_new_turn:
-                            return TurnOutcome(
-                                status="aborted",
-                                thread_id=extract_thread_id_from_path(active_path) or thread_id,
-                                rollout_path=active_path,
-                                turn_id=ev_turn if isinstance(ev_turn, str) else active_turn_id,
-                                started_at=started_at,
-                                completed_at=str(ev.get("timestamp") or ""),
-                                last_agent_message=last_assistant_text,
-                                abort_reason=str(payload.get("reason") or "aborted"),
-                                tool_calls_count=tool_calls,
-                                events_observed=events_observed,
-                                elapsed_wall_sec=time.monotonic() - t0,
-                                raw_event=ev,
-                            )
+                    msg = payload.get("last_agent_message")
+                    final_msg = msg if isinstance(msg, str) and msg.strip() else chosen.last_assistant_text
+                    return TurnOutcome(
+                        status="completed",
+                        thread_id=chosen.thread_id or thread_id,
+                        rollout_path=chosen.path,
+                        turn_id=ev_turn if isinstance(ev_turn, str) else chosen.active_turn_id,
+                        started_at=chosen.started_at or str(payload.get("started_at") or ""),
+                        completed_at=str(ev.get("timestamp") or payload.get("completed_at") or ""),
+                        duration_ms=payload.get("duration_ms")
+                        if isinstance(payload.get("duration_ms"), int)
+                        else None,
+                        last_agent_message=final_msg,
+                        tool_calls_count=chosen.tool_calls,
+                        events_observed=chosen.events_observed,
+                        elapsed_wall_sec=time.monotonic() - t0,
+                        raw_event=ev,
+                    )
+                if chosen.terminal_status == "aborted":
+                    payload = chosen.terminal_payload
+                    ev = chosen.terminal_event
+                    ev_turn = payload.get("turn_id")
+                    return TurnOutcome(
+                        status="aborted",
+                        thread_id=chosen.thread_id or thread_id,
+                        rollout_path=chosen.path,
+                        turn_id=ev_turn if isinstance(ev_turn, str) else chosen.active_turn_id,
+                        started_at=chosen.started_at,
+                        completed_at=str(ev.get("timestamp") or ""),
+                        last_agent_message=chosen.last_assistant_text,
+                        abort_reason=str(payload.get("reason") or "aborted"),
+                        tool_calls_count=chosen.tool_calls,
+                        events_observed=chosen.events_observed,
+                        elapsed_wall_sec=time.monotonic() - t0,
+                        raw_event=ev,
+                    )
 
-            if active_turn_id is None and elapsed >= start_ack_timeout_sec:
+            if locked_key is None and elapsed >= start_ack_timeout_sec:
                 return TurnOutcome(
                     status="timeout",
-                    thread_id=extract_thread_id_from_path(active_path) if active_path else thread_id,
-                    rollout_path=active_path,
+                    thread_id=thread_id,
+                    rollout_path=None,
                     turn_id=None,
                     abort_reason="start_ack_timeout: no new task_started observed in Codex rollout logs",
-                    events_observed=events_observed,
+                    events_observed=sum(t.events_observed for t in trackers.values()),
                     elapsed_wall_sec=elapsed,
                 )
 
             time.sleep(poll_interval_sec)
+
+
+def _normalize_cwd(path_str: str | None) -> str | None:
+    if not path_str:
+        return None
+    try:
+        resolved = str(Path(path_str).expanduser().resolve())
+    except OSError:
+        resolved = str(path_str).strip()
+    return resolved.lower() if Path.cwd().drive else resolved
+
+
+def _cwd_matches(session_cwd: str | None, hint_cwd: str | None) -> bool:
+    norm_s = _normalize_cwd(session_cwd)
+    norm_h = _normalize_cwd(hint_cwd)
+    if not norm_s or not norm_h:
+        return False
+    if norm_s == norm_h:
+        return True
+    try:
+        ps = Path(norm_s)
+        ph = Path(norm_h)
+        return ps.is_relative_to(ph) or ph.is_relative_to(ps)
+    except ValueError:
+        return False
+
+
+def _normalize_prompt_snippet(text: str | None, limit: int = 120) -> str:
+    if not text:
+        return ""
+    collapsed = " ".join(text.split()).strip()
+    return collapsed[:limit]
+
+
+def _update_prompt_match(tracker: _CandidateTracker, observed_text: str, norm_prompt_hint: str) -> None:
+    obs = _normalize_prompt_snippet(observed_text, limit=max(len(norm_prompt_hint) + 40, 200))
+    if not obs:
+        return
+    if norm_prompt_hint in obs or obs in norm_prompt_hint:
+        tracker.matched_prompt = True
+    elif tracker.matched_prompt is not True:
+        tracker.matched_prompt = False
 
 
 def _extract_message_text(payload: dict[str, Any]) -> str:

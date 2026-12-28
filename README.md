@@ -2,7 +2,11 @@
 
 [English](README.en.md) | 简体中文 · **[Linux 版指南](docs/LINUX.md)** | **[Windows 版指南](docs/WINDOWS.md)**
 
-**Codex 桌面端实时可见接力与自主迭代编排器**：直接接管本机 Codex 桌面端窗口，分步骤发送提示词、实时在屏幕上看到 Codex 思考与执行、通过底层 `~/.codex/sessions/*.jsonl` 事件流精准判停；在每轮方案执行完成后，支持总控 AI（如 Antigravity）**自动采集客观证据包（diff + 测试矩阵）、审查完成度并打分、识别缺口后自主重新制定下一轮改进方案继续接力**，直到达到目标完成度与高质量效果。
+**Codex Relay — 让 Codex 接着干活，你先去睡觉。**
+
+睡前把多阶段任务安排好，`codex-relay` 会直接驱动你屏幕上的 Codex 桌面端按顺序执行、自动跑测试检查结果、出错自动返工；遇到无法解决或归属不明的问题自动暂停，醒来直接查看完整的执行与验收报告。
+
+> 底层定位：面向 Codex 桌面端的**实时可见接力与自主迭代编排器**——支持无障碍树实时可见输入、底层 `~/.codex/sessions/*.jsonl` 强轮次绑定判停、断点指纹续跑，以及总控 AI（如 Antigravity）驱动的客观取证、独立裁判终验收与多轮再规划闭环。
 
 ## 为什么做 `codex-relay`？
 
@@ -31,15 +35,15 @@ flowchart LR
 ## 核心特性
 
 - **实时可见接管，零刷新、零写锁冲突**：通过 [`cua-driver`](https://cua.ai/docs/cua-driver) 识别 Codex 桌面端窗口与无障碍树输入框（支持长对话自动扩超时重试），采用剪贴板无损粘贴，全程在 Codex 桌面端实时可见。
-- **底层事件流精准判停（Dual-Signal Detection）**：发送前拍摄 `RolloutBaseline` 快照（含全量已知会话字节偏移，切回旧会话亦零历史误判），发送后监听 `task_started` / `task_complete` / `turn_aborted` 并辅以界面“停止生成”按钮双校验。
-- **单步验收 + 自动返工闭环**：每一步可配置本地 `verify_cmd`，失败自动截取报错回传给 Codex 修复。
-- **v0.4.0 三权分立终验收与一次性独立裁判（Athlete / Coach / Fresh Ephemeral Judge）**：
-  - `AcceptanceCriterion` 用户视角验收清单（支持 UI 排版/文字溢出/换行/帧率流畅度/功能/稳定性分类与 `must_pass` 一票否决）；
-  - `AuditBundle` 视觉/性能附件挂载（`evidence_artifacts` 支持挂载 UI 截图、帧率日志、仿真报告并自动校验存在性）；
+- **底层事件流精准判停与强轮次绑定（v0.4.1 加固）**：发送前对已知会话建立全量基线快照，发送后必须确认本轮新 `task_started` 并只接受对应 `turn_id` 的完成/中止事件；多会话并行时结合工作目录与提示词指纹隔离，归属不明时自动返回 `ambiguous` 暂停接力，杜绝旧任务结束或串台误判。
+- **单步验收 + 自动返工 + 无效循环早停**：每一步可配置本地 `verify_cmd`，失败自动截取报错回传给 Codex 修复；连续出现相同报错且工作区无实质代码变更时提前早停，避免白烧额度。
+- **三权分立终验收与硬闸门（v0.4.0 / v0.4.1）**：
+  - `AcceptanceCriterion` 用户视角验收清单（支持 UI 排版/文字溢出/换行/帧率流畅度/功能/稳定性分类与 `must_pass` 必过项全覆盖校验，漏评或未过一律拒绝放行）；
+  - `AuditBundle` 视觉/性能附件挂载与完整性核验（自动校验本地 `checkpoint` 执行状态及 `evidence_artifacts` 存在性，执行失败或证据缺失即使高分也拦截）；
   - `relay_prepare_judge_brief` 零偏见裁判包生成器：自动剥离开发过程与自夸汇报，只把固定用户视角标准、客观证据和上轮未过项（防审美震荡）交给**全新无上下文独立裁判 Subagent**，先盲查挑刺再逐条判 Pass/Fail，结论落地后**立即销毁该裁判**，下轮重开全新裁判；
-  - `IterationSession` 升级至 **6 重强护栏**（必选检查全绿、分数达标、最大轮数、连续停滞早停、必过用户体验项与 `critical` 盲查缺陷一票否决、一次性裁判 `judge_session_id` 防复用校验）。
+  - `IterationSession` 强护栏覆盖 MCP 与 CLI 全链路（必选检查全绿、本地任务执行成功、必过项全覆盖且全过、证据完整、0 个 `critical` 盲查缺陷、分数达标、最大轮数与停滞早停、一次性裁判 `judge_session_id` 防复用）。
   - 随仓附带 Antigravity 专属闭环技能 [skills/codex-relay-autoloop/SKILL.md](skills/codex-relay-autoloop/SKILL.md)，装入 `~/.gemini/config/skills/` 后任意新对话自动按三权分立闭环运转。
-- **原子 Checkpoint 断点续跑 + 双形态接入（CLI + 零依赖 stdio MCP Server）**：支持独立挂机运行或接入 Antigravity / Claude Code。
+- **步骤指纹原子 Checkpoint 断点续跑 + 双形态接入（CLI + 零依赖 stdio MCP Server）**：每步记录内容、验收命令、工作目录与上游链式指纹，修改任务定义后 `--resume` 自动失效重跑，避免假完成。
 
 ## 平台支持（Linux 版 / Windows 版独立分层）
 

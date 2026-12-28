@@ -50,6 +50,7 @@ TOOLS: list[dict[str, Any]] = [
                 "prompt": {"type": "string", "minLength": 1},
                 "thread_id": {"type": "string"},
                 "title_hint": {"type": "string"},
+                "cwd_hint": {"type": "string"},
                 "timeout_sec": {"type": "number", "minimum": 5, "default": 1800},
                 "start_ack_timeout_sec": {"type": "number", "minimum": 2, "default": 45},
             },
@@ -352,6 +353,7 @@ class RelayMcpServer:
                 str(args["prompt"]),
                 thread_id=args.get("thread_id"),
                 title_hint=args.get("title_hint"),
+                cwd_hint=args.get("cwd_hint"),
                 timeout_sec=float(args.get("timeout_sec", self.config.default_step_timeout_sec)),
                 start_ack_timeout_sec=float(
                     args.get("start_ack_timeout_sec", self.config.start_ack_timeout_sec)

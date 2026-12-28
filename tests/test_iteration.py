@@ -51,6 +51,10 @@ def test_iteration_replan_then_accept_flow(tmp_path: Path) -> None:
         verdict="accept",
         summary="All criteria satisfied cleanly.",
         met_criteria=["Core logic works", "Edge cases tested"],
+        criterion_judgments=[
+            {"criterion_id": "ac-01", "status": "pass", "evidence": "Core tests green"},
+            {"criterion_id": "ac-02", "status": "pass", "evidence": "Edge cases covered"},
+        ],
         gaps=[],
         required_checks_passed=True,
         changed_files_count=3,
@@ -192,3 +196,107 @@ def test_run_cli_iteration_loop_end_to_end_two_rounds(tmp_path: Path) -> None:
     assert result["final_score"] == 92.0
     assert len(driver.sent_prompts) == 2
     assert Path(result["report_path"]).is_file()
+
+
+def test_run_cli_iteration_loop_blocks_accept_on_critical_blind_issue_or_failed_plan(tmp_path: Path) -> None:
+    """CLI loop must forward blind_issues/criterion_judgments and block accept on critical defects or failed plan."""
+    codex_home = tmp_path / ".codex"
+    tid = "77777777-8888-7777-6666-555555555555"
+    rollout = codex_home / "sessions" / "2026" / "12" / "28" / f"rollout-2026-12-28T12-00-00-{tid}.jsonl"
+
+    # Case 1: CLI reviewer reports a critical blind issue while still giving verdict='accept' & score=96.
+    plan_ok = tmp_path / "plan_ok.json"
+    plan_ok.write_text(
+        json.dumps({"name": "ok-plan", "cwd": str(tmp_path), "steps": [{"id": "s1", "prompt": "Work"}]}),
+        encoding="utf-8",
+    )
+    reviewer_critical = tmp_path / "reviewer_critical.py"
+    reviewer_critical.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "from pathlib import Path",
+                "Path(sys.argv[1]).write_text(json.dumps({",
+                "  'score': 96,",
+                "  'verdict': 'accept',",
+                "  'summary': 'Looks mostly fine',",
+                "  'blind_issues': [{'severity': 'critical', 'area': 'logic', 'description': 'Payment double charge'}],",
+                "  'criterion_judgments': [{'criterion_id': 'ac-01', 'status': 'pass', 'evidence': 'ok'}],",
+                "}), encoding='utf-8')",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = RelayConfig(
+        codex_home=codex_home,
+        poll_interval_sec=0.02,
+        start_ack_timeout_sec=2.0,
+        post_complete_settle_sec=0.0,
+        state_dir=tmp_path / "state_crit",
+    )
+    runner1 = RelayRunner(MockDesktopDriver(rollout, thread_id=tid, delay_sec=0.02), RolloutWatcher(codex_home), cfg)
+    py = sys.executable
+    res_crit = run_cli_iteration_loop(
+        runner1,
+        goal="Block critical blind issue",
+        initial_plan_path=plan_ok,
+        review_cmd=f'"{py}" "{reviewer_critical}" "{{review_out}}"',
+        cwd=tmp_path,
+        state_dir=tmp_path / "state_crit",
+        acceptance_criteria=["No double charges"],
+        target_score=85.0,
+        max_rounds=1,
+    )
+    assert res_crit["status"] == "escalated"
+    assert "critical_blind_issues" in (res_crit["last_decision"]["guardrail_override"] or "")
+
+    # Case 2: Local plan step fails, yet external reviewer scores 98 and says accept -> MUST be rejected!
+    plan_fail = tmp_path / "plan_fail.json"
+    plan_fail.write_text(
+        json.dumps(
+            {
+                "name": "fail-plan",
+                "cwd": str(tmp_path),
+                "steps": [
+                    {
+                        "id": "s1",
+                        "prompt": "Broken step",
+                        "verify_cmd": f'"{py}" -c "import sys; sys.exit(1)"',
+                        "max_retries": 0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    reviewer_98 = tmp_path / "reviewer_98.py"
+    reviewer_98.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "from pathlib import Path",
+                "Path(sys.argv[1]).write_text(json.dumps({",
+                "  'score': 98,",
+                "  'verdict': 'accept',",
+                "  'summary': 'Rubber stamp 98',",
+                "  'criterion_judgments': [{'criterion_id': 'ac-01', 'status': 'pass', 'evidence': 'claimed ok'}],",
+                "}), encoding='utf-8')",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    runner2 = RelayRunner(MockDesktopDriver(rollout, thread_id=tid, delay_sec=0.02), RolloutWatcher(codex_home), cfg)
+    res_fail = run_cli_iteration_loop(
+        runner2,
+        goal="Block failed checkpoint",
+        initial_plan_path=plan_fail,
+        review_cmd=f'"{py}" "{reviewer_98}" "{{review_out}}"',
+        cwd=tmp_path,
+        state_dir=tmp_path / "state_fail",
+        acceptance_criteria=["Plan succeeds"],
+        target_score=85.0,
+        max_rounds=1,
+    )
+    assert res_fail["status"] == "escalated"
+    assert "checkpoint_execution_failed" in (res_fail["last_decision"]["guardrail_override"] or "")

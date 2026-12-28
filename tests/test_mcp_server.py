@@ -128,6 +128,10 @@ def test_mcp_autonomous_review_and_replan_tools(tmp_path: Path) -> None:
             "summary": "High quality achieved",
             "judge_mode": "fresh_ephemeral",
             "judge_session_id": "mcp-judge-2",
+            "criterion_judgments": [
+                {"criterion_id": "ac-01", "status": "pass", "evidence": "Unit tests green"},
+                {"criterion_id": "ac-02", "status": "pass", "evidence": "Edge cases verified"},
+            ],
             "gaps": [],
             "audit_json_path": audit_res["audit_json_path"],
         },

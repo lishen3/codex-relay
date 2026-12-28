@@ -2,7 +2,11 @@
 
 English | [简体中文](README.md) · **[Linux Guide](docs/LINUX.md)** | **[Windows Guide](docs/WINDOWS.md)**
 
-**Real-time visible desktop relay & autonomous review/re-plan orchestrator for Codex Desktop.** Drive your live Codex Desktop window step by step, watch prompts and responses stream in real time, detect turn completion reliably from `~/.codex/sessions/*.jsonl`, and let an orchestrator AI (like Antigravity) **collect objective post-round audit bundles (git diff + verification matrix), score completion quality, and autonomously formulate follow-up improvement plans** until your target quality bar is reached.
+**Codex Relay — Let Codex keep working while you get some sleep.**
+
+Queue your multi-step tasks before bed: `codex-relay` drives your live Codex Desktop window step by step, runs local verification tests, automatically feeds errors back for rework, pauses cleanly when stuck or ambiguous, and leaves a full execution & acceptance report ready in the morning.
+
+> Under the hood: a **real-time visible desktop relay & autonomous review/re-plan orchestrator** for Codex Desktop — featuring strict turn/session binding over `~/.codex/sessions/*.jsonl`, fingerprinted checkpoint resume, stagnant-rework early stopping, objective audit bundles, and fresh ephemeral judge acceptance guardrails.
 
 ## Why `codex-relay`?
 

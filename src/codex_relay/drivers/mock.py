@@ -22,11 +22,13 @@ class MockDesktopDriver(RelayDriver):
         rollout_path: Path,
         *,
         thread_id: str | None = None,
+        cwd: str | Path | None = None,
         responder: Callable[[str, int], tuple[str, str]] | None = None,
         delay_sec: float = 0.05,
     ) -> None:
         self.rollout_path = Path(rollout_path)
         self.thread_id = thread_id or str(uuid.uuid4())
+        self.cwd = str(cwd) if cwd is not None else str(self.rollout_path.parent)
         self.responder = responder
         self.delay_sec = delay_sec
         self.sent_prompts: list[str] = []
@@ -66,9 +68,16 @@ class MockDesktopDriver(RelayDriver):
                     {
                         "timestamp": now,
                         "type": "session_meta",
-                        "payload": {"id": self.thread_id, "cwd": str(self.rollout_path.parent)},
+                        "payload": {"id": self.thread_id, "cwd": self.cwd},
                     }
                 )
+            self._append(
+                {
+                    "timestamp": now,
+                    "type": "response_item",
+                    "payload": {"type": "message", "role": "user", "content": prompt},
+                }
+            )
             self._append(
                 {
                     "timestamp": now,

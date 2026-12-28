@@ -20,7 +20,7 @@ from codex_relay.acceptance import (
 from codex_relay.audit import AuditCheckSpec, collect_audit_bundle, save_audit_bundle
 from codex_relay.plan import load_plan
 from codex_relay.runner import RelayRunner
-from codex_relay.state import utc_now_iso
+from codex_relay.state import load_checkpoint, utc_now_iso
 
 
 VALID_VERDICTS = ("accept", "replan", "escalate")
@@ -322,17 +322,60 @@ def record_round_review(
     if thread_id:
         session.thread_id = thread_id
 
-    # Pull objective facts from audit_json_path if provided and caller omitted explicit flags.
+    # Pull objective facts from audit_json_path & checkpoint_path if provided.
     checks_ok = True if required_checks_passed is None else bool(required_checks_passed)
     changed_count = 0 if changed_files_count is None else int(changed_files_count)
+    checkpoint_ok: bool | None = None
+    missing_artifacts: list[str] = []
+    audit_evidence_missing = False
+
     if audit_json_path:
         ap = Path(audit_json_path).expanduser().resolve()
-        if ap.is_file():
-            audit_data = json.loads(ap.read_text(encoding="utf-8"))
-            if required_checks_passed is None:
-                checks_ok = bool(audit_data.get("all_required_checks_passed", True))
-            if changed_files_count is None:
-                changed_count = len(audit_data.get("changed_files") or [])
+        if not ap.is_file():
+            audit_evidence_missing = True
+            checks_ok = False
+        else:
+            try:
+                audit_data = json.loads(ap.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                audit_evidence_missing = True
+                checks_ok = False
+            else:
+                if required_checks_passed is None:
+                    checks_ok = bool(audit_data.get("all_required_checks_passed", True))
+                if changed_files_count is None:
+                    changed_count = len(audit_data.get("changed_files") or [])
+                cp_passed_val = audit_data.get("checkpoint_passed")
+                cp_summary = audit_data.get("checkpoint_summary")
+                if cp_passed_val is not None:
+                    checkpoint_ok = bool(cp_passed_val)
+                elif isinstance(cp_summary, dict):
+                    checkpoint_ok = (
+                        str(cp_summary.get("status", "")) == "completed"
+                        and int(cp_summary.get("failed_steps", 0)) == 0
+                    )
+                for art in audit_data.get("evidence_artifacts") or []:
+                    if isinstance(art, dict) and not bool(art.get("exists", True)):
+                        art_path = str(art.get("path") or "<unknown>")
+                        if art_path not in missing_artifacts:
+                            missing_artifacts.append(art_path)
+                for m_art in audit_data.get("missing_evidence_artifacts") or []:
+                    m_str = str(m_art)
+                    if m_str and m_str not in missing_artifacts:
+                        missing_artifacts.append(m_str)
+
+    if checkpoint_path and checkpoint_ok is not False:
+        cp = Path(checkpoint_path).expanduser().resolve()
+        if not cp.is_file():
+            checkpoint_ok = False
+        else:
+            try:
+                cp_state = load_checkpoint(cp)
+                checkpoint_ok = cp_state.status == "completed" and all(
+                    rec.status == "passed" for rec in cp_state.steps.values()
+                )
+            except (OSError, ValueError, KeyError):
+                checkpoint_ok = False
 
     norm_blind = normalize_blind_issues(blind_issues)
     norm_judgments = normalize_criterion_judgments(criterion_judgments)
@@ -346,11 +389,20 @@ def record_round_review(
     clean_judge_id = judge_session_id.strip() if isinstance(judge_session_id, str) and judge_session_id.strip() else None
 
     # Compute veto conditions from structured criteria and blind issues.
-    must_pass_ids = {c.id for c in session.structured_criteria if c.must_pass}
-    failed_must_pass = [
-        f"{j.criterion_id}({j.status})"
-        for j in norm_judgments
-        if j.status in ("fail", "blocked") and (not must_pass_ids or j.criterion_id in must_pass_ids)
+    must_pass_list = [c.id for c in session.structured_criteria if c.must_pass]
+    must_pass_ids = set(must_pass_list)
+    failed_must_pass: list[str] = []
+    failed_must_pass_ids: set[str] = set()
+    passed_must_pass_ids: set[str] = set()
+    for j in norm_judgments:
+        if j.status in ("fail", "blocked") and (not must_pass_ids or j.criterion_id in must_pass_ids):
+            failed_must_pass.append(f"{j.criterion_id}({j.status})")
+            failed_must_pass_ids.add(j.criterion_id)
+        elif j.status == "pass" and j.criterion_id in must_pass_ids:
+            passed_must_pass_ids.add(j.criterion_id)
+
+    missing_must_pass = [
+        cid for cid in must_pass_list if cid not in passed_must_pass_ids and cid not in failed_must_pass_ids
     ]
     critical_blind = [b.description for b in norm_blind if b.severity == "critical"]
 
@@ -359,15 +411,23 @@ def record_round_review(
     override_reasons: list[str] = []
 
     if effective == "accept":
-        # Guardrail 1: Required local checks must pass.
+        # Guardrail 1: Required local checks, checkpoint execution, and audit evidence must be valid.
+        if audit_evidence_missing:
+            override_reasons.append("audit_evidence_missing")
         if not checks_ok:
             override_reasons.append("required_checks_failed")
+        if checkpoint_ok is False:
+            override_reasons.append("checkpoint_execution_failed")
+        if missing_artifacts:
+            override_reasons.append(f"missing_evidence_artifacts ({len(missing_artifacts)})")
         # Guardrail 2: Score must meet target_score.
         if float(score) < session.target_score:
             override_reasons.append(f"score_below_target ({score:.1f} < {session.target_score:.1f})")
-        # Guardrail 5: Any must_pass user-perspective criterion fail/blocked or critical blind issue vetoes accept.
+        # Guardrail 5: Every must_pass criterion must be explicitly judged PASS, and 0 critical blind issues.
         if failed_must_pass:
             override_reasons.append(f"must_pass_criteria_failed ({', '.join(failed_must_pass)})")
+        if missing_must_pass:
+            override_reasons.append(f"must_pass_criteria_missing ({', '.join(missing_must_pass)})")
         if critical_blind:
             override_reasons.append(f"critical_blind_issues ({len(critical_blind)})")
         # Guardrail 6: Fresh ephemeral judge requirement & non-reuse check.
@@ -395,8 +455,20 @@ def record_round_review(
 
     override = "; ".join(override_reasons) if override_reasons else None
 
-    # Merge explicit gaps with failed judgments / critical blind issues so nothing slips through.
+    # Merge explicit gaps with failed/missing judgments, execution failures, and critical blind issues.
     merged_gaps = [str(x).strip() for x in (gaps or []) if str(x).strip()]
+    if checkpoint_ok is False:
+        tag = "[execution] Local relay plan checkpoint did not complete cleanly"
+        if tag not in merged_gaps:
+            merged_gaps.append(tag)
+    for m_art in missing_artifacts:
+        tag = f"[evidence] Missing required evidence artifact: {m_art}"
+        if tag not in merged_gaps:
+            merged_gaps.append(tag)
+    for cid in missing_must_pass:
+        tag = f"[{cid}] Missing required must_pass criterion judgment"
+        if tag not in merged_gaps:
+            merged_gaps.append(tag)
     for j in norm_judgments:
         if j.status in ("fail", "blocked"):
             tag = f"[{j.criterion_id}] {j.issue or j.evidence or j.status}".strip()
@@ -468,6 +540,9 @@ def record_round_review(
         "score_history": scores_so_far,
         "blind_issues_count": len(norm_blind),
         "failed_must_pass_criteria": failed_must_pass,
+        "missing_must_pass_criteria": missing_must_pass,
+        "checkpoint_passed": checkpoint_ok,
+        "missing_evidence_artifacts": missing_artifacts,
         "open_gaps": decision.gaps,
         "session_path": str(session_path),
         "report_path": str(report_path),
@@ -562,7 +637,8 @@ def run_cli_iteration_loop(
     cwd: Path,
     state_dir: Path,
     audit_checks: list[AuditCheckSpec | dict[str, Any] | str] | None = None,
-    acceptance_criteria: list[str] | None = None,
+    acceptance_criteria: list[AcceptanceCriterion | dict[str, Any] | str] | None = None,
+    require_fresh_judge: bool = False,
     target_score: float = 85.0,
     max_rounds: int = 4,
     min_score_delta: float = 3.0,
@@ -582,6 +658,7 @@ def run_cli_iteration_loop(
         cwd=cwd,
         state_dir=state_dir,
         acceptance_criteria=acceptance_criteria,
+        require_fresh_judge=require_fresh_judge,
         target_score=target_score,
         max_rounds=max_rounds,
         min_score_delta=min_score_delta,
@@ -664,6 +741,10 @@ def run_cli_iteration_loop(
             met_criteria=rev_data.get("met_criteria"),
             gaps=rev_data.get("gaps"),
             next_plan_rationale=str(rev_data.get("next_plan_rationale", "")),
+            judge_mode=str(rev_data.get("judge_mode") or "external_cmd"),
+            judge_session_id=rev_data.get("judge_session_id"),
+            blind_issues=rev_data.get("blind_issues"),
+            criterion_judgments=rev_data.get("criterion_judgments"),
             plan_path=str(current_plan_path),
             checkpoint_path=str(summary.checkpoint_path),
             audit_json_path=str(audit_json),

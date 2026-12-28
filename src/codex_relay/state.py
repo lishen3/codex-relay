@@ -28,6 +28,8 @@ class AttemptRecord:
     verify_exit_code: int | None = None
     verify_excerpt: str = ""
     error: str | None = None
+    error_fingerprint: str | None = None
+    diff_fingerprint: str | None = None
     timestamp: str = field(default_factory=utc_now_iso)
 
 
@@ -36,6 +38,7 @@ class StepRecord:
     step_id: str
     title: str
     status: str = "pending"  # pending | running | passed | failed | skipped
+    fingerprint: str | None = None
     attempts: list[AttemptRecord] = field(default_factory=list)
     started_at: str | None = None
     finished_at: str | None = None
@@ -70,13 +73,19 @@ class CheckpointState:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "CheckpointState":
+        attempt_fields = set(AttemptRecord.__dataclass_fields__.keys())
         steps: dict[str, StepRecord] = {}
         for sid, raw in (data.get("steps") or {}).items():
-            attempts = [AttemptRecord(**a) for a in (raw.get("attempts") or [])]
+            attempts = [
+                AttemptRecord(**{k: v for k, v in a.items() if k in attempt_fields})
+                for a in (raw.get("attempts") or [])
+                if isinstance(a, dict)
+            ]
             steps[sid] = StepRecord(
                 step_id=raw.get("step_id", sid),
                 title=raw.get("title", sid),
                 status=raw.get("status", "pending"),
+                fingerprint=raw.get("fingerprint"),
                 attempts=attempts,
                 started_at=raw.get("started_at"),
                 finished_at=raw.get("finished_at"),

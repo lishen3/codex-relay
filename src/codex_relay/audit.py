@@ -67,7 +67,9 @@ class AuditBundle:
     checks: list[AuditCheckResult] = field(default_factory=list)
     all_required_checks_passed: bool = True
     checkpoint_summary: dict[str, Any] | None = None
+    checkpoint_passed: bool | None = None
     evidence_artifacts: list[EvidenceArtifact] = field(default_factory=list)
+    missing_evidence_artifacts: list[str] = field(default_factory=list)
     notes: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -98,6 +100,16 @@ class AuditBundle:
             )
             for a in (data.get("evidence_artifacts") or [])
         ]
+        cp_summary = data.get("checkpoint_summary")
+        cp_passed = data.get("checkpoint_passed")
+        if cp_passed is None and isinstance(cp_summary, dict):
+            cp_passed = (
+                str(cp_summary.get("status", "")) == "completed"
+                and int(cp_summary.get("failed_steps", 0)) == 0
+            )
+        missing_arts = data.get("missing_evidence_artifacts")
+        if missing_arts is None:
+            missing_arts = [a.path for a in artifacts if not a.exists]
         return cls(
             audit_id=str(data["audit_id"]),
             cwd=str(data["cwd"]),
@@ -113,8 +125,10 @@ class AuditBundle:
             git_diff_excerpt=str(data.get("git_diff_excerpt", "")),
             checks=checks,
             all_required_checks_passed=bool(data.get("all_required_checks_passed", True)),
-            checkpoint_summary=data.get("checkpoint_summary"),
+            checkpoint_summary=cp_summary,
+            checkpoint_passed=bool(cp_passed) if cp_passed is not None else None,
             evidence_artifacts=artifacts,
+            missing_evidence_artifacts=[str(x) for x in missing_arts],
             notes=str(data.get("notes", "")),
         )
 
@@ -360,10 +374,17 @@ def collect_audit_bundle(
     if checkpoint_path is not None:
         cp = Path(checkpoint_path).expanduser().resolve()
         if cp.is_file():
-            bundle.checkpoint_summary = _summarize_checkpoint(cp)
+            cs = _summarize_checkpoint(cp)
+            bundle.checkpoint_summary = cs
+            bundle.checkpoint_passed = (
+                cs.get("status") == "completed" and int(cs.get("failed_steps", 0)) == 0
+            )
+        else:
+            bundle.checkpoint_passed = False
 
     # 4. Attach optional visual/runtime evidence artifacts
     bundle.evidence_artifacts = normalize_evidence_artifacts(evidence_artifacts)
+    bundle.missing_evidence_artifacts = [art.path for art in bundle.evidence_artifacts if not art.exists]
 
     return bundle
 
@@ -379,6 +400,16 @@ def render_audit_markdown(bundle: AuditBundle) -> str:
         + (f" (branch=`{bundle.git_branch}`, head=`{bundle.git_head}`)" if bundle.is_git_repo else ""),
         f"- **Git Diff Check**: `{'PASS' if bundle.git_diff_check_passed else 'FAIL'}`",
         f"- **Required Checks Passed**: `{'YES' if bundle.all_required_checks_passed else 'NO'}`",
+        *(
+            [f"- **Checkpoint Passed**: `{'YES' if bundle.checkpoint_passed else 'NO'}`"]
+            if bundle.checkpoint_passed is not None
+            else []
+        ),
+        *(
+            [f"- **Missing Evidence Artifacts**: `{len(bundle.missing_evidence_artifacts)}`"]
+            if bundle.missing_evidence_artifacts
+            else []
+        ),
         "",
     ]
     if bundle.notes:
