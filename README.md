@@ -35,6 +35,8 @@ flowchart LR
 ## 核心特性
 
 - **实时可见接管，零刷新、零写锁冲突**：通过 [`cua-driver`](https://cua.ai/docs/cua-driver) 识别 Codex 桌面端窗口与无障碍树输入框（支持长对话自动扩超时重试），采用剪贴板无损粘贴，全程在 Codex 桌面端实时可见。
+- **v0.5.1 无人多轮自主迭代（Autopilot 长跑闭环）**：
+  - **一次确认《总目标契约》，整晚免确认多轮自动迭代**：通过 `autonomous_mode=true`、`desired_outcome`（最终期望效果）、`milestones`（阶段里程碑）、`min_rounds`（防第 1 轮草率提前收工）与 `stop_at` / `max_runtime_hours`（到点自动收尾），让总控 AI（Antigravity）每轮结束后自动找新问题、**免确认自动制定下一轮方案**、继续派给 Codex 执行，并每轮自动向微信/飞书推送进度战报！
 - **v0.5.0 无人值守三大核心能力（额度自动续跑 + 夜间托管 + 手机通知）**：
   - **额度恢复后自动续跑**：直接解析 Codex 原生 `token_count.rate_limits.resets_at` 精确重置时间戳（辅以 UI/文本时间解析与退避兜底），撞限额自动进入 `waiting_quota` 休眠、零对话污染，恢复后无缝续跑（支持 `codex-relay quota` 与 MCP `relay_quota` 一键查余量）；
   - **真正的夜间托管模式（`night_mode`）**：支持 `stop_at` 跨午夜截止时间、`max_runtime_hours`、`max_quota_wait_hours`；检测到当前在 `main`/`master` 时**自动新建并切到 `codex-relay/night-*` 安全托管分支**；实时监测桌面端审批弹窗（`Approve`/`允许`），遇高危授权立即暂停；结束自动生成 `morning_report.md` 晨间验收报告（示例见 [examples/night_mode_plan.yaml](examples/night_mode_plan.yaml)）；
@@ -152,7 +154,22 @@ codex-relay run examples/sample_plan.yaml --resume .codex-relay/relay_YYYYMMDDTH
 
 在接入 `codex-relay` MCP 后，先打开你的 **Codex 桌面端**并切换到目标项目会话窗口（不要最小化），然后在 Antigravity / Claude Code 等总控 AI 的任意新对话里直接复制以下话术即可：
 
-#### 1. 三权分立高完成度闭环（盲查摸底 + 实时执行 + 独立一次性裁判终验收，最推荐！）
+#### 1. 通宵无人多轮自主迭代（定好大方向和最终效果，确认一次就去睡觉，最推荐！）
+
+```text
+/goal 请使用 codex-relay 的通宵无人多轮自主迭代模式（v0.5.1 Autopilot）推进 <项目路径>：
+- 大方向：<你想做什么，例如“把商城订单与支付模块做到生产可用”>
+- 最终期望效果：<你早上醒来想看到的最终效果，例如“全流程零报错、UI 无溢出错位、核心单测全绿、边界异常全覆盖”>
+- 夜间边界：最多跑 10 轮，最少打磨 3 轮，目标分值 90 分，最晚明早 08:00 自动收尾。
+
+请按以下协议执行：
+1. 先检查现状，给我一份《总目标契约》（拆解 3~5 个阶段里程碑、明确用户视角必过验收项、第 1 轮计划）；
+2. 等我回复确认这一次后，调用 relay_iteration_init（开启 autonomous_mode=true、require_fresh_judge=true、notify_each_round=true、min_rounds=3、max_rounds=10、stop_at="08:00"），我就会离开电脑去睡觉；
+3. 从第 1 轮结束起，**后续第 2~N 轮自动改进方案无需再等我确认**：每轮完成后自动 relay_audit_run 客观取证 -> 召唤全新一次性独立裁判按最终期望效果和剩余里程碑深挖新问题 -> 立即销毁裁判 -> 调用 relay_record_review（自动推微信/飞书本轮战报）-> 只要还有未完成里程碑或未达标，立即免确认自动制定下一轮方案并驱动 Codex 桌面端（开启 night_mode 自动切托管分支与额度自动续跑）继续执行；
+4. 仅在全部里程碑与必过项达标、到达 08:00 截止时间、触发停滞护栏或遇到高危审批红线时停止，并在最后输出完整晨间演进报告。
+```
+
+#### 2. 单轮/短程三权分立终验收闭环（白天可控多轮打磨）
 
 ```text
 请帮我推进 <项目路径> 的 <核心目标>，最终要达到高质量可交付效果。

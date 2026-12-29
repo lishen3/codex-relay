@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import subprocess
-from typing import Any
+import time
+from typing import Any, Callable
 
 from codex_relay.acceptance import (
     AcceptanceCriterion,
@@ -18,6 +19,8 @@ from codex_relay.acceptance import (
     normalize_criterion_judgments,
 )
 from codex_relay.audit import AuditCheckSpec, collect_audit_bundle, save_audit_bundle
+from codex_relay.night_mode import NightModeConfig, resolve_deadline_epoch
+from codex_relay.notifier import NotificationConfig, NotificationEvent, Notifier
 from codex_relay.plan import load_plan
 from codex_relay.runner import RelayRunner
 from codex_relay.state import load_checkpoint, utc_now_iso
@@ -41,6 +44,7 @@ class ReviewDecision:
     judge_session_id: str | None = None
     blind_issues: list[BlindIssue] = field(default_factory=list)
     criterion_judgments: list[CriterionJudgment] = field(default_factory=list)
+    completed_milestones: list[str] = field(default_factory=list)
     requested_verdict: str | None = None
     guardrail_override: str | None = None
     reviewed_at: str = field(default_factory=utc_now_iso)
@@ -63,24 +67,39 @@ class RoundRecord:
 
 @dataclass
 class IterationSession:
-    """Persistent multi-round goal session with 6-layer acceptance & anti-loop guardrails."""
+    """Persistent multi-round goal session with acceptance, autopilot, and anti-loop guardrails."""
 
     iteration_id: str
     goal: str
     cwd: str
+    desired_outcome: str = ""
+    milestones: list[str] = field(default_factory=list)
+    completed_milestones: list[str] = field(default_factory=list)
     acceptance_criteria: list[str] = field(default_factory=list)
     structured_criteria: list[AcceptanceCriterion] = field(default_factory=list)
     require_fresh_judge: bool = False
+    autonomous_mode: bool = False
+    min_rounds: int = 1
     target_score: float = 85.0
     max_rounds: int = 4
     min_score_delta: float = 3.0
     stagnation_limit: int = 2
+    stop_at: str | None = None
+    max_runtime_hours: float | None = None
+    deadline_epoch: float | None = None
+    deadline_label: str | None = None
+    reject_major_blind_issues: bool = False
+    notify_each_round: bool = True
     thread_id: str | None = None
-    status: str = "active"  # "active" | "accepted" | "escalated"
+    status: str = "active"  # "active" | "accepted" | "escalated" | "stopped_deadline"
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
     rounds: list[RoundRecord] = field(default_factory=list)
     stop_reason: str | None = None
+
+    def remaining_milestones(self) -> list[str]:
+        done = {m.strip() for m in self.completed_milestones if m.strip()}
+        return [m for m in self.milestones if m.strip() and m.strip() not in done]
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -102,6 +121,7 @@ class IterationSession:
                     judge_session_id=raw_rev.get("judge_session_id"),
                     blind_issues=normalize_blind_issues(raw_rev.get("blind_issues")),
                     criterion_judgments=normalize_criterion_judgments(raw_rev.get("criterion_judgments")),
+                    completed_milestones=[str(x) for x in (raw_rev.get("completed_milestones") or [])],
                     requested_verdict=raw_rev.get("requested_verdict"),
                     guardrail_override=raw_rev.get("guardrail_override"),
                     reviewed_at=str(raw_rev.get("reviewed_at") or utc_now_iso()),
@@ -133,13 +153,28 @@ class IterationSession:
             iteration_id=str(data["iteration_id"]),
             goal=str(data["goal"]),
             cwd=str(data["cwd"]),
+            desired_outcome=str(data.get("desired_outcome") or ""),
+            milestones=[str(x).strip() for x in (data.get("milestones") or []) if str(x).strip()],
+            completed_milestones=[
+                str(x).strip() for x in (data.get("completed_milestones") or []) if str(x).strip()
+            ],
             acceptance_criteria=raw_plain or [c.description for c in structured],
             structured_criteria=structured,
             require_fresh_judge=bool(data.get("require_fresh_judge", False)),
+            autonomous_mode=bool(data.get("autonomous_mode", False)),
+            min_rounds=max(1, int(data.get("min_rounds", 1))),
             target_score=float(data.get("target_score", 85.0)),
             max_rounds=int(data.get("max_rounds", 4)),
             min_score_delta=float(data.get("min_score_delta", 3.0)),
             stagnation_limit=int(data.get("stagnation_limit", 2)),
+            stop_at=data.get("stop_at"),
+            max_runtime_hours=float(data["max_runtime_hours"])
+            if data.get("max_runtime_hours") is not None
+            else None,
+            deadline_epoch=float(data["deadline_epoch"]) if data.get("deadline_epoch") is not None else None,
+            deadline_label=data.get("deadline_label"),
+            reject_major_blind_issues=bool(data.get("reject_major_blind_issues", False)),
+            notify_each_round=bool(data.get("notify_each_round", True)),
             thread_id=data.get("thread_id"),
             status=str(data.get("status", "active")),
             created_at=str(data.get("created_at") or utc_now_iso()),
@@ -160,13 +195,22 @@ def create_iteration(
     goal: str,
     cwd: str | Path,
     state_dir: Path,
+    desired_outcome: str = "",
+    milestones: list[str] | None = None,
     acceptance_criteria: list[AcceptanceCriterion | dict[str, Any] | str] | None = None,
     require_fresh_judge: bool = False,
+    autonomous_mode: bool = False,
+    min_rounds: int = 1,
     target_score: float = 85.0,
     max_rounds: int = 4,
     min_score_delta: float = 3.0,
     stagnation_limit: int = 2,
+    stop_at: str | None = None,
+    max_runtime_hours: float | None = None,
+    reject_major_blind_issues: bool = False,
+    notify_each_round: bool = True,
     thread_id: str | None = None,
+    clock_fn: Callable[[], float] | None = None,
 ) -> tuple[IterationSession, Path, Path]:
     """Create and persist a new multi-round iterative goal session."""
     clean_goal = goal.strip()
@@ -176,9 +220,30 @@ def create_iteration(
         raise ValueError("Iteration 'target_score' must be between 0 and 100.")
     if max_rounds < 1:
         raise ValueError("Iteration 'max_rounds' must be >= 1.")
+    if min_rounds < 1:
+        raise ValueError("Iteration 'min_rounds' must be >= 1.")
+    if min_rounds > max_rounds:
+        raise ValueError("Iteration 'min_rounds' must be <= 'max_rounds'.")
     if stagnation_limit < 0:
         raise ValueError("Iteration 'stagnation_limit' must be >= 0.")
 
+    deadline_epoch: float | None = None
+    deadline_label: str | None = None
+    if stop_at or max_runtime_hours is not None:
+        nm_cfg = NightModeConfig.from_dict(
+            {
+                "enabled": True,
+                "stop_at": stop_at,
+                "max_runtime_hours": max_runtime_hours,
+            }
+        )
+        now_ts = (clock_fn or time.time)()
+        deadline_epoch, deadline_label = resolve_deadline_epoch(
+            nm_cfg,
+            started_at=datetime.fromtimestamp(now_ts).astimezone(),
+        )
+
+    clean_milestones = [str(m).strip() for m in (milestones or []) if str(m).strip()]
     work_dir = Path(cwd).expanduser().resolve()
     structured = normalize_acceptance_criteria(acceptance_criteria)
     iter_id = datetime.now(timezone.utc).strftime("iter_%Y%m%dT%H%M%S_%fZ")
@@ -186,13 +251,23 @@ def create_iteration(
         iteration_id=iter_id,
         goal=clean_goal,
         cwd=str(work_dir),
+        desired_outcome=desired_outcome.strip(),
+        milestones=clean_milestones,
         acceptance_criteria=[c.description for c in structured],
         structured_criteria=structured,
         require_fresh_judge=bool(require_fresh_judge),
+        autonomous_mode=bool(autonomous_mode),
+        min_rounds=int(min_rounds),
         target_score=float(target_score),
         max_rounds=int(max_rounds),
         min_score_delta=float(min_score_delta),
         stagnation_limit=int(stagnation_limit),
+        stop_at=stop_at.strip() if isinstance(stop_at, str) and stop_at.strip() else None,
+        max_runtime_hours=float(max_runtime_hours) if max_runtime_hours is not None else None,
+        deadline_epoch=deadline_epoch,
+        deadline_label=deadline_label,
+        reject_major_blind_issues=bool(reject_major_blind_issues),
+        notify_each_round=bool(notify_each_round),
         thread_id=thread_id,
     )
     session_path = _iterations_dir(state_dir) / f"{iter_id}.json"
@@ -262,6 +337,12 @@ def prepare_judge_brief_for_session(
         audit_md_path=audit_md_path,
         prior_failed_items=prior_failed,
         extra_evidence_paths=extra_evidence_paths,
+        desired_outcome=session.desired_outcome,
+        milestones=session.milestones,
+        completed_milestones=session.completed_milestones,
+        min_rounds=session.min_rounds,
+        autonomous_mode=session.autonomous_mode,
+        reject_major_blind_issues=session.reject_major_blind_issues,
     )
     brief_path: Path | None = None
     if save_brief:
@@ -279,6 +360,9 @@ def prepare_judge_brief_for_session(
         "iteration_id": session.iteration_id,
         "round_num": next_round,
         "require_fresh_judge": session.require_fresh_judge,
+        "autonomous_mode": session.autonomous_mode,
+        "min_rounds": session.min_rounds,
+        "remaining_milestones": session.remaining_milestones(),
         "criteria_count": len(session.structured_criteria),
         "prior_failed_count": len(prior_failed),
         "previous_judge_session_ids": used_judge_ids,
@@ -300,6 +384,7 @@ def record_round_review(
     judge_session_id: str | None = None,
     blind_issues: list[BlindIssue | dict[str, Any] | str] | None = None,
     criterion_judgments: list[CriterionJudgment | dict[str, Any]] | None = None,
+    completed_milestones: list[str] | None = None,
     plan_path: str | None = None,
     checkpoint_path: str | None = None,
     audit_json_path: str | None = None,
@@ -307,6 +392,8 @@ def record_round_review(
     required_checks_passed: bool | None = None,
     changed_files_count: int | None = None,
     thread_id: str | None = None,
+    notifier: Notifier | None = None,
+    clock_fn: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     """Record a judge/reviewer's score & verdict for the completed round and enforce 6 guardrails."""
     if not (0.0 <= float(score) <= 100.0):
@@ -405,6 +492,14 @@ def record_round_review(
         cid for cid in must_pass_list if cid not in passed_must_pass_ids and cid not in failed_must_pass_ids
     ]
     critical_blind = [b.description for b in norm_blind if b.severity == "critical"]
+    major_blind = [b.description for b in norm_blind if b.severity == "major"]
+
+    # Merge newly verified milestones into session milestone progress.
+    newly_done_milestones = [str(m).strip() for m in (completed_milestones or []) if str(m).strip()]
+    for m in newly_done_milestones:
+        if m not in session.completed_milestones:
+            session.completed_milestones.append(m)
+    remaining_milestones = session.remaining_milestones()
 
     round_num = len(session.rounds) + 1
     effective = requested
@@ -430,6 +525,8 @@ def record_round_review(
             override_reasons.append(f"must_pass_criteria_missing ({', '.join(missing_must_pass)})")
         if critical_blind:
             override_reasons.append(f"critical_blind_issues ({len(critical_blind)})")
+        if session.reject_major_blind_issues and major_blind:
+            override_reasons.append(f"major_blind_issues ({len(major_blind)})")
         # Guardrail 6: Fresh ephemeral judge requirement & non-reuse check.
         if session.require_fresh_judge:
             if norm_judge_mode != "fresh_ephemeral":
@@ -438,13 +535,24 @@ def record_round_review(
                 override_reasons.append("fresh_judge_session_id_missing")
             elif clean_judge_id in prior_judge_ids:
                 override_reasons.append(f"reused_judge_session_id ({clean_judge_id})")
+        # Guardrail 7: Autopilot long-run depth (min_rounds + milestones completion).
+        if round_num < session.min_rounds:
+            override_reasons.append(f"min_rounds_not_reached ({round_num}/{session.min_rounds})")
+        if remaining_milestones:
+            override_reasons.append(f"milestones_incomplete ({len(remaining_milestones)} remaining)")
         if override_reasons:
             effective = "replan"
 
-    # Guardrail 3 & 4: Anti-loop checks when continuing ("replan").
+    # Guardrail 3, 4 & 8: Anti-loop and night deadline checks when continuing ("replan").
     scores_so_far = [r.review.score for r in session.rounds if r.review is not None] + [float(score)]
+    now_ts = (clock_fn or time.time)()
+    hit_deadline = False
     if effective == "replan":
-        if round_num >= session.max_rounds:
+        if session.deadline_epoch is not None and now_ts >= session.deadline_epoch:
+            effective = "escalate"
+            hit_deadline = True
+            override_reasons.append(f"night_deadline_reached ({session.deadline_label or 'deadline'})")
+        elif round_num >= session.max_rounds:
             effective = "escalate"
             override_reasons.append(f"max_rounds_reached ({round_num}/{session.max_rounds})")
         elif _is_stagnating(scores_so_far, session.min_score_delta, session.stagnation_limit):
@@ -455,7 +563,7 @@ def record_round_review(
 
     override = "; ".join(override_reasons) if override_reasons else None
 
-    # Merge explicit gaps with failed/missing judgments, execution failures, and critical blind issues.
+    # Merge explicit gaps with failed/missing judgments, execution failures, remaining milestones, and blind issues.
     merged_gaps = [str(x).strip() for x in (gaps or []) if str(x).strip()]
     if checkpoint_ok is False:
         tag = "[execution] Local relay plan checkpoint did not complete cleanly"
@@ -475,10 +583,14 @@ def record_round_review(
             if tag not in merged_gaps:
                 merged_gaps.append(tag)
     for b in norm_blind:
-        if b.severity == "critical":
-            tag = f"[blind:critical:{b.area}] {b.description}"
+        if b.severity == "critical" or (session.reject_major_blind_issues and b.severity == "major"):
+            tag = f"[blind:{b.severity}:{b.area}] {b.description}"
             if tag not in merged_gaps:
                 merged_gaps.append(tag)
+    for rem_m in remaining_milestones:
+        tag = f"[milestone] {rem_m}"
+        if tag not in merged_gaps:
+            merged_gaps.append(tag)
 
     decision = ReviewDecision(
         score=float(score),
@@ -491,6 +603,7 @@ def record_round_review(
         judge_session_id=clean_judge_id,
         blind_issues=norm_blind,
         criterion_judgments=norm_judgments,
+        completed_milestones=newly_done_milestones,
         requested_verdict=requested if requested != effective else None,
         guardrail_override=override,
     )
@@ -511,6 +624,11 @@ def record_round_review(
         session.stop_reason = f"Target quality reached on round {round_num} (score={score:.1f})."
         should_continue = False
         recommended_action = "deliver_final_report"
+    elif hit_deadline:
+        session.status = "stopped_deadline"
+        session.stop_reason = f"Reached overnight deadline ({session.deadline_label}) after round {round_num}."
+        should_continue = False
+        recommended_action = "deliver_morning_report"
     elif effective == "escalate":
         session.status = "escalated"
         session.stop_reason = override or "Reviewer escalated for human decision."
@@ -523,6 +641,74 @@ def record_round_review(
         recommended_action = "replan_and_run_next_round"
 
     report_path = save_iteration(session, session_path)
+
+    # Emit automatic mobile/webhook progress report when configured.
+    notification_sent = False
+    active_notifier = notifier
+    if active_notifier is None and session.notify_each_round:
+        env_ncfg = NotificationConfig.from_dict(None, use_env=True)
+        if env_ncfg.has_any_channel():
+            active_notifier = Notifier(env_ncfg)
+
+    if active_notifier is not None and session.notify_each_round:
+        score_trail = " -> ".join(f"{s:.0f}" for s in scores_so_far)
+        milestone_str = (
+            f"{len(session.completed_milestones)}/{len(session.milestones)}"
+            if session.milestones
+            else "-"
+        )
+        if should_continue:
+            ev = NotificationEvent(
+                event_type="round_progress",
+                level="info",
+                title=f"Codex Relay 第 {round_num} 轮完成，自动进入第 {round_num + 1} 轮",
+                plan_name=session.goal[:60],
+                progress=f"第 {round_num}/{session.max_rounds} 轮 | 评分 {score_trail}",
+                summary=decision.summary or f"剩余 {len(decision.gaps)} 个待改进项，正在自动规划下一轮。",
+                details={
+                    "里程碑进度": milestone_str,
+                    "待解决缺口": len(decision.gaps),
+                    "下轮方向": decision.next_plan_rationale[:160] or "-",
+                },
+            )
+            res = active_notifier.notify(ev)
+            notification_sent = any(v.get("ok") for v in res.values())
+        else:
+            lvl = "success" if effective == "accept" else "warning"
+            title_map = {
+                "accepted": f"Codex Relay 终验收通过（共 {round_num} 轮）",
+                "stopped_deadline": f"Codex Relay 到点自动收尾（共 {round_num} 轮）",
+                "escalated": f"Codex Relay 触发护栏暂停（第 {round_num} 轮）",
+            }
+            ev = NotificationEvent(
+                event_type="finished",
+                level=lvl,
+                title=title_map.get(session.status, f"Codex Relay 迭代结束（第 {round_num} 轮）"),
+                plan_name=session.goal[:60],
+                progress=f"共 {round_num} 轮 | 评分走势 {score_trail}",
+                summary=session.stop_reason or decision.summary or session.status,
+                details={
+                    "里程碑进度": milestone_str,
+                    "剩余缺口": len(decision.gaps),
+                    "演进报告": str(report_path),
+                },
+            )
+            res = active_notifier.notify(ev)
+            notification_sent = any(v.get("ok") for v in res.values())
+
+    auto_proceed = bool(should_continue and session.autonomous_mode)
+    next_directive = (
+        f"AUTOPILOT ACTIVE: User pre-authorized unattended multi-round execution. "
+        f"Do NOT pause or ask for plan confirmation. Immediately formulate Round {round_num + 1} "
+        f"targeting open_gaps and remaining_milestones, and dispatch to Codex Desktop via codex-relay."
+        if auto_proceed
+        else (
+            f"Proceed to formulate Round {round_num + 1} targeting open_gaps."
+            if should_continue
+            else (session.stop_reason or "Iteration stopped.")
+        )
+    )
+
     return {
         "iteration_id": session.iteration_id,
         "round_num": round_num,
@@ -535,14 +721,20 @@ def record_round_review(
         "judge_session_id": clean_judge_id,
         "guardrail_override": override,
         "should_continue": should_continue,
+        "autonomous_mode": session.autonomous_mode,
+        "auto_proceed_without_user_confirmation": auto_proceed,
         "recommended_action": recommended_action,
+        "next_round_directive": next_directive,
         "remaining_rounds": max(0, session.max_rounds - round_num),
         "score_history": scores_so_far,
         "blind_issues_count": len(norm_blind),
         "failed_must_pass_criteria": failed_must_pass,
         "missing_must_pass_criteria": missing_must_pass,
+        "completed_milestones": list(session.completed_milestones),
+        "remaining_milestones": remaining_milestones,
         "checkpoint_passed": checkpoint_ok,
         "missing_evidence_artifacts": missing_artifacts,
+        "notification_sent": notification_sent,
         "open_gaps": decision.gaps,
         "session_path": str(session_path),
         "report_path": str(report_path),
@@ -555,15 +747,34 @@ def render_iteration_report(session: IterationSession) -> str:
         f"# Iteration Report: {session.iteration_id}",
         "",
         f"- **Goal**: {session.goal}",
+        *(
+            [f"- **Desired Final Outcome**: {session.desired_outcome}"]
+            if session.desired_outcome
+            else []
+        ),
         f"- **Working Directory**: `{session.cwd}`",
-        f"- **Status**: `{session.status}`",
-        f"- **Target Score**: `{session.target_score:.1f}/100` | **Max Rounds**: `{session.max_rounds}`",
+        f"- **Status**: `{session.status}` | **Autopilot Mode**: `{session.autonomous_mode}`",
+        f"- **Target Score**: `{session.target_score:.1f}/100` | **Rounds**: `min={session.min_rounds}, max={session.max_rounds}`",
         f"- **Stagnation Guard**: `{session.stagnation_limit}` consecutive deltas `< {session.min_score_delta}`",
+        *(
+            [f"- **Overnight Deadline**: `{session.deadline_label}`"]
+            if session.deadline_label
+            else []
+        ),
         f"- **Thread ID**: `{session.thread_id or 'unbound'}`",
     ]
     if session.stop_reason:
         lines.append(f"- **Stop Reason**: {session.stop_reason}")
     lines.append("")
+
+    if session.milestones:
+        done_set = {m.strip() for m in session.completed_milestones}
+        lines.append("## Milestones")
+        lines.append("")
+        for m in session.milestones:
+            mark = "x" if m.strip() in done_set else " "
+            lines.append(f"- [{mark}] {m}")
+        lines.append("")
 
     if session.acceptance_criteria:
         lines.append("## Acceptance Criteria")
@@ -637,12 +848,20 @@ def run_cli_iteration_loop(
     cwd: Path,
     state_dir: Path,
     audit_checks: list[AuditCheckSpec | dict[str, Any] | str] | None = None,
+    desired_outcome: str = "",
+    milestones: list[str] | None = None,
     acceptance_criteria: list[AcceptanceCriterion | dict[str, Any] | str] | None = None,
     require_fresh_judge: bool = False,
+    autonomous_mode: bool = False,
+    min_rounds: int = 1,
     target_score: float = 85.0,
     max_rounds: int = 4,
     min_score_delta: float = 3.0,
     stagnation_limit: int = 2,
+    stop_at: str | None = None,
+    max_runtime_hours: float | None = None,
+    reject_major_blind_issues: bool = False,
+    notify_each_round: bool = True,
     thread_id: str | None = None,
     review_timeout_sec: float = 600.0,
 ) -> dict[str, Any]:
@@ -657,12 +876,20 @@ def run_cli_iteration_loop(
         goal=goal,
         cwd=cwd,
         state_dir=state_dir,
+        desired_outcome=desired_outcome,
+        milestones=milestones,
         acceptance_criteria=acceptance_criteria,
         require_fresh_judge=require_fresh_judge,
+        autonomous_mode=autonomous_mode,
+        min_rounds=min_rounds,
         target_score=target_score,
         max_rounds=max_rounds,
         min_score_delta=min_score_delta,
         stagnation_limit=stagnation_limit,
+        stop_at=stop_at,
+        max_runtime_hours=max_runtime_hours,
+        reject_major_blind_issues=reject_major_blind_issues,
+        notify_each_round=notify_each_round,
         thread_id=thread_id,
     )
     iter_work_dir = session_path.parent / session.iteration_id
@@ -745,6 +972,7 @@ def run_cli_iteration_loop(
             judge_session_id=rev_data.get("judge_session_id"),
             blind_issues=rev_data.get("blind_issues"),
             criterion_judgments=rev_data.get("criterion_judgments"),
+            completed_milestones=rev_data.get("completed_milestones"),
             plan_path=str(current_plan_path),
             checkpoint_path=str(summary.checkpoint_path),
             audit_json_path=str(audit_json),

@@ -141,12 +141,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="External reviewer command template using {audit_json}, {review_out}, {next_plan_out}.",
     )
     p_iter.add_argument("--cwd", type=Path, default=Path.cwd())
+    p_iter.add_argument("--desired-outcome", default="", help="Desired final outcome description.")
+    p_iter.add_argument("--milestone", action="append", default=[], help="Milestone item (repeatable).")
+    p_iter.add_argument("--autonomous", action="store_true", help="Enable unattended multi-round autopilot mode.")
+    p_iter.add_argument("--min-rounds", type=int, default=1)
     p_iter.add_argument("--check", action="append", default=[], help="Audit check command (repeatable).")
     p_iter.add_argument("--criteria", action="append", default=[], help="Acceptance criterion (repeatable).")
     p_iter.add_argument("--target-score", type=float, default=85.0)
     p_iter.add_argument("--max-rounds", type=int, default=4)
     p_iter.add_argument("--min-score-delta", type=float, default=3.0)
     p_iter.add_argument("--stagnation-limit", type=int, default=2)
+    p_iter.add_argument("--stop-at", default=None, help="Overnight wall-clock cutoff (local HH:MM).")
+    p_iter.add_argument("--max-hours", type=float, default=None, help="Overnight max runtime hours.")
+    p_iter.add_argument("--reject-major-blind", action="store_true", help="Also veto accept on major blind issues.")
     p_iter.add_argument("--thread-id", default=None)
     p_iter.add_argument("--state-dir", type=Path, default=None)
     p_iter.add_argument("--json", action="store_true", dest="as_json")
@@ -487,11 +494,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cwd=cwd,
                 state_dir=state_dir,
                 audit_checks=args.check,
+                desired_outcome=args.desired_outcome,
+                milestones=args.milestone,
                 acceptance_criteria=args.criteria,
+                autonomous_mode=args.autonomous,
+                min_rounds=args.min_rounds,
                 target_score=args.target_score,
                 max_rounds=args.max_rounds,
                 min_score_delta=args.min_score_delta,
                 stagnation_limit=args.stagnation_limit,
+                stop_at=args.stop_at,
+                max_runtime_hours=args.max_hours,
+                reject_major_blind_issues=args.reject_major_blind,
                 thread_id=args.thread_id,
             )
             if args.as_json:

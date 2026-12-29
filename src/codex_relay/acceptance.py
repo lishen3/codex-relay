@@ -197,6 +197,12 @@ def build_fresh_judge_brief(
     audit_md_path: str | Path | None = None,
     prior_failed_items: list[str] | None = None,
     extra_evidence_paths: list[str] | None = None,
+    desired_outcome: str = "",
+    milestones: list[str] | None = None,
+    completed_milestones: list[str] | None = None,
+    min_rounds: int = 1,
+    autonomous_mode: bool = False,
+    reject_major_blind_issues: bool = False,
 ) -> str:
     """Build a sanitized, zero-development-history prompt for a fresh ephemeral judge agent.
 
@@ -254,6 +260,18 @@ def build_fresh_judge_brief(
         "",
         f"- Target workspace: `{cwd}`",
     ]
+    if desired_outcome and desired_outcome.strip():
+        lines.extend(["", "### Desired Final Outcome (North Star)", "", desired_outcome.strip(), ""])
+
+    done_set = {m.strip() for m in (completed_milestones or []) if m.strip()}
+    remaining_milestones = [m for m in (milestones or []) if m.strip() and m.strip() not in done_set]
+    if milestones:
+        lines.extend(["", "### Milestone Roadmap Progress", ""])
+        for m in milestones:
+            mark = "x" if m.strip() in done_set else " "
+            lines.append(f"- [{mark}] {m.strip()}")
+        lines.append("")
+
     if audit_md_path:
         lines.append(f"- Objective audit report: `{audit_md_path}`")
     if audit_json_path:
@@ -266,6 +284,16 @@ def build_fresh_judge_brief(
         lines.extend(["", "## 3. Runtime / Visual Evidence Artifacts to Inspect", "", *artifact_lines])
 
     lines.extend(["", "## 4. Two-Phase Independent Evaluation Protocol", ""])
+    phase_a_extra: list[str] = []
+    if autonomous_mode or remaining_milestones or round_num < min_rounds:
+        phase_a_extra = [
+            "",
+            "**Continuous Deep-Discovery Mandate (Unattended Multi-Round Polish)**:",
+            f"- Current round is {round_num} (minimum required rounds: {min_rounds}; remaining milestones: {len(remaining_milestones)}).",
+            "- Do NOT rubber-stamp `accept` merely because a minimal happy path runs.",
+            "- Actively compare the current implementation against the **Desired Final Outcome** and remaining milestones,",
+            "  and surface the highest-value real engineering, UX, edge-case, performance, or test gaps to drive the next round.",
+        ]
     lines.extend(
         [
             "### Phase A — Blind Problem Discovery (Run BEFORE checking the rubric)",
@@ -274,6 +302,7 @@ def build_fresh_judge_brief(
             "frame-rate drops, visual jitter/blur, text overflow or broken wrapping, unresponsive UI,",
             "unhandled edge cases, missing error handling, or regressions.",
             "List every concrete issue under `blind_issues` with severity (`critical`, `major`, `minor`).",
+            *phase_a_extra,
             "",
             "### Phase B — User-Perspective Acceptance Rubric",
             "Evaluate EVERY criterion below strictly as `pass`, `fail`, or `blocked`, citing concrete",
@@ -322,6 +351,7 @@ def build_fresh_judge_brief(
             '  "criterion_judgments": [',
             '    {"criterion_id": "ac-01", "status": "pass|fail|blocked", "evidence": "...", "issue": ""}',
             "  ],",
+            '  "completed_milestones": ["Milestone title genuinely verified as complete"],',
             '  "met_criteria": ["ac-01"],',
             '  "gaps": ["Concrete defect to fix in the next round"],',
             '  "next_plan_rationale": "What the next round must target if verdict is replan"',
@@ -329,7 +359,13 @@ def build_fresh_judge_brief(
             "```",
             "",
             "Rules:",
-            "- Any `MUST PASS` criterion that is `fail` or `blocked`, or any `critical` blind issue, MUST NOT receive `accept`.",
+            "- Any `MUST PASS` criterion that is `fail`, `blocked`, or omitted, or any `critical` blind issue, MUST NOT receive `accept`.",
+            *(
+                ["- `reject_major_blind_issues` is enabled: any `major` blind issue also blocks `accept`."]
+                if reject_major_blind_issues
+                else []
+            ),
+            "- Only include a milestone in `completed_milestones` if you directly verified it is genuinely done.",
             "- Never fabricate observations you did not directly verify; mark unverifiable visual/runtime items as `blocked`.",
         ]
     )

@@ -1,116 +1,132 @@
 ---
 name: codex-relay-autoloop
 description: >-
-  Three-branch autonomous closed-loop orchestration for Antigravity + codex-relay:
-  Athlete (Codex Desktop) executes visibly -> Coach (Antigravity) collects objective audit +
-  visual evidence -> Fresh Ephemeral Judge (zero-context read-only subagent, destroyed after
-  each verdict) performs blind problem discovery & user-perspective acceptance judging ->
-  Coach re-plans until accepted under 6 guardrails.
+  Unattended multi-round Autopilot & three-branch closed-loop orchestration for Antigravity +
+  codex-relay (v0.5.1): User approves ONE Goal Charter upfront -> Athlete (Codex Desktop) executes
+  visibly -> Coach (Antigravity) collects objective audit + visual evidence -> Fresh Ephemeral
+  Judge (zero-context read-only subagent, destroyed after each verdict) hunts new problems against
+  the desired final outcome -> Coach automatically drafts Round N+1 WITHOUT pausing for per-round
+  confirmation and loops until all milestones & acceptance criteria pass, deadline hits, or a
+  safety guardrail stops it.
 ---
 
-# codex-relay Autonomous Execution & Fresh Ephemeral Judge Loop (v0.4.0)
+# codex-relay Unattended Multi-Round Autopilot Protocol (v0.5.1)
 
-This skill enforces strict **separation of powers** so the agent that writes code never grades its
-own homework:
+This skill enforces both **separation of powers** (the agent that writes code never grades its own
+homework) and **zero-interrupt overnight autonomy** (once the user approves the upfront Goal
+Charter, the loop keeps finding problems, drafting follow-up plans, executing via Codex Desktop,
+and re-auditing across many rounds without waking the user up).
 
-1. **Athlete (Codex Desktop via `codex-relay`)**: executes implementation plans visibly on screen.
-2. **Coach (Antigravity orchestrator)**: defines user-perspective criteria, prepares round plans,
-   collects objective evidence, and formulates follow-up plans from judge findings.
+1. **Athlete (Codex Desktop via `codex-relay`)**: executes implementation plans visibly on screen
+   (with night-mode Git branch protection, quota reset auto-resume, and approval-prompt pause).
+2. **Coach (Antigravity orchestrator)**: aligns the Goal Charter once in Round 0, then runs the
+   autonomous multi-round loop: objective audit -> fresh judge -> auto-replan (no user pause) ->
+   dispatch next round.
 3. **Fresh Ephemeral Judge (zero-context read-only subagent, destroyed after each verdict)**:
-   performs blind problem discovery first, then grades every user-perspective criterion strictly
-   from observed code, test results, and runtime/UI screenshots.
+   performs blind problem discovery against the **Desired Final Outcome** and remaining
+   **Milestones**, grades every user-perspective criterion strictly from observed evidence, and
+   surfaces the next highest-value gaps.
 
 ## When to Activate
 
-- The user asks Antigravity to drive Codex Desktop via `codex-relay` and autonomously verify
-  completion quality, re-plan improvements, and run a final independent acceptance check.
-- The user wants high end-user polish (UI layout, wrapping, overflow, frame rate, smoothness,
-  clarity, or strict engineering reliability) via an accept -> fix -> re-accept loop.
+- The user gives a high-level direction and desired final outcome and wants Antigravity + Codex
+  Desktop to **autonomously iterate for multiple rounds overnight without asking for confirmation
+  between rounds**.
+- The user asks Antigravity to drive Codex Desktop via `codex-relay` with independent acceptance
+  auditing, milestone progression, and automatic re-planning.
 
 ## Hard Guardrails
 
-1. **Never let the athlete or a stale judge grade final acceptance**: Always initialize with
-   `require_fresh_judge=True` (default in MCP) and spawn a brand-new, zero-context read-only
-   subagent for each acceptance round.
-2. **Destroy the judge immediately after its verdict**: After receiving the judge's JSON verdict,
-   ALWAYS terminate it (`manage_subagents(Action="kill", ConversationIds=[judge_id])`) so every
-   subsequent round starts with a completely fresh judge. Never reuse `judge_session_id`.
-3. **Prevent subjective oscillation**: Keep the user-perspective `acceptance_criteria` fixed across
-   rounds. Use `relay_prepare_judge_brief` so Round N+1's fresh judge receives ONLY the objective
-   audit snapshot + fixed rubric + prior round's failed items (never developer chat logs).
-4. **Never relax safety, precision, or test gates**: Never weaken tests or thresholds to force an
+1. **One upfront Goal Charter confirmation, then Zero-Interrupt Autopilot**:
+   - In **Round 0**, align the Goal Charter with the user ONCE (Goal, Desired Final Outcome,
+     Milestones, Acceptance Criteria, `min_rounds`, `max_rounds`, `stop_at` / `max_runtime_hours`,
+     and explicit pre-authorization for Rounds 2..N).
+   - Once confirmed and `relay_iteration_init(..., autonomous_mode=True)` is active, whenever
+     `relay_record_review` returns `auto_proceed_without_user_confirmation == True`, **DO NOT stop
+     to ask "Should I proceed to Round N+1?" or wait for per-round plan approval**. Immediately
+     formulate Round N+1 targeting `open_gaps` & `remaining_milestones` and dispatch it to Codex.
+2. **Never let the athlete or a stale judge grade acceptance**: Always initialize with
+   `require_fresh_judge=True` and spawn a brand-new, zero-context read-only subagent for each
+   round. Immediately terminate it via `manage_subagents(Action="kill", ConversationIds=[judge_id])`
+   as soon as its verdict is recorded. Never reuse `judge_session_id`.
+3. **Never stop prematurely on a superficial first pass**: Use `desired_outcome`, `milestones`, and
+   `min_rounds` (e.g. `2` or `3`) so Round 1 cannot rubber-stamp `accept` just because a minimal
+   happy path compiles.
+4. **Never relax safety, precision, or test gates**: Do not weaken tests or thresholds to force an
    `accept`.
-5. **Respect authorization boundaries**: Pause with `verdict="escalate"` before destructive file
-   deletions, core config rewrites, or pushing to protected branches without user consent.
+5. **Respect high-risk red lines**: Even in `autonomous_mode=True`, immediately pause with
+   `verdict="escalate"` if a step requires deleting critical user data, force-pushing to `main`,
+   deploying to production, rewriting secrets/core infra configs outside project scope, or if
+   Codex Desktop pauses on an approval dialog (`paused_approval`).
 
-## Closed-Loop Execution Procedure
+## Unattended Closed-Loop Procedure
 
-### Step 0 — Preflight, Blind Discovery & User-Perspective Acceptance Rubric
+### Round 0 — One-Time Goal Charter Alignment (Only User Confirmation Needed)
 
-1. Call `relay_doctor` to verify `cua-driver` (`windows-cua` or `linux-cua`) and a visible Codex
-   Desktop window.
-2. **Optional Blind Baseline Discovery**: Before editing code on an existing project, dispatch a
-   read-only diagnostic prompt (or inspect directly) to test whether the AI can independently
-   identify existing bugs, UI/UX flaws, jitter, overflow, or architectural gaps.
-3. **Define concrete user-perspective `acceptance_criteria`** (structured dicts with `id`,
-   `category` in `ui/ux/performance/functionality/reliability/docs`, `description`,
-   `verification_hint`, and `must_pass: true/false`), e.g.:
-   - `ui-01` (`ui`, `must_pass=true`): "No text overflow or clipping at 1280x720; buttons wrap cleanly."
-   - `ux-01` (`ux`, `must_pass=true`): "Scrolling and interactions feel smooth with no visible jitter."
-   - `func-01` (`functionality`, `must_pass=true`): "Core workflow completes end-to-end with clear error messages."
-4. Call `relay_iteration_init` with `goal`, `cwd`, `acceptance_criteria`, `require_fresh_judge=True`,
-   `target_score` (default `85` or `88`), and `max_rounds` (default `4`).
+1. Call `relay_doctor` and `relay_quota` to verify `cua-driver`, visible Codex Desktop window, and
+   current quota headroom.
+2. Propose a concise **Goal Charter** for the user to approve ONCE before stepping away:
+   - **Goal & Desired Final Outcome**: concrete description of the end state the user wants.
+   - **Milestones** (3–6 progressive stages, e.g., core feature -> edge cases & error handling ->
+     UI/UX polish -> performance & full regression tests).
+   - **User-Perspective Acceptance Criteria** (`must_pass` items across `functionality`, `ui`, `ux`,
+     `performance`, `reliability`).
+   - **Autopilot Bounds**: `autonomous_mode=True`, `min_rounds` (e.g. `2`–`3`), `max_rounds` (e.g.
+     `8`–`15`), `target_score` (e.g. `90`), `stop_at` (e.g. `"08:00"`), `max_runtime_hours` (e.g.
+     `8`), and `night_mode` Git auto-branch protection (`codex-relay/night-*`).
+   - **Round 1 initial plan**.
+3. Wait for the user's single confirmation (recommend `/goal` for overnight unattended execution).
+4. Call `relay_iteration_init` with `autonomous_mode=True`, `require_fresh_judge=True`,
+   `desired_outcome`, `milestones`, `acceptance_criteria`, `min_rounds`, `max_rounds`,
+   `target_score`, `stop_at`, `max_runtime_hours`, and `notify_each_round=True`.
 
-### Step 1 — Plan & Dispatch Round N to Athlete (Codex Desktop)
+### Round N (N = 1, 2, ..., max_rounds) — Fully Autonomous Loop
 
-1. Formulate a focused plan for Round N (for Round 2+, target `open_gaps` and `failed_must_pass_criteria`
-   from Round N-1).
-2. Dispatch visibly to Codex Desktop via `relay_run_plan` or sequential `relay_send_and_wait`.
+#### Step 1 — Dispatch Round N to Athlete (Codex Desktop)
 
-### Step 2 — Objective Audit & Visual/Runtime Evidence Collection
+1. For Round 1, use the approved initial direction.
+2. For Round 2+, **without asking the user for confirmation**, craft a focused plan directly
+   addressing `open_gaps`, `failed_must_pass_criteria`, and the next item in `remaining_milestones`.
+3. Write the round plan YAML (with `night_mode.enabled: true` so quota exhaustion auto-waits for
+   reset and Git stays on the safe night branch) and execute via `relay_run_plan` (or sequential
+   `relay_send_and_wait`).
+4. If `relay_run_plan` returns `paused_approval` or `paused_quota` or `stopped_deadline`, stop the
+   loop cleanly and report the pause reason & morning report path.
 
-1. After Codex finishes Round N, collect any runtime/visual evidence needed by your rubric:
-   - For web/UI/desktop apps: capture screenshots, FPS/perf traces, or DOM snapshots using the
-     browser/chrome-devtools/cua-driver tools.
-   - For backend/algorithm/robotics projects: run the local build, test suite, or headless sim.
-2. Call `relay_audit_run` with:
-   - `cwd`: target workspace;
-   - `checks`: required verification commands;
-   - `checkpoint_path`: checkpoint from `relay_run_plan` (if used);
-   - `evidence_artifacts`: list of screenshot/log/report paths captured above;
-   - `prefix`: `round_0N`.
+#### Step 2 — Objective Post-Round Audit & Visual/Runtime Evidence
 
-### Step 3 — Fresh Ephemeral Independent Judge (Spawn -> Judge -> Destroy)
+1. Collect any runtime/visual evidence required by the criteria (tests, build, lint, screenshots,
+   FPS/perf logs).
+2. Call `relay_audit_run` with `cwd`, `checks`, `checkpoint_path`, `evidence_artifacts`, and
+   `prefix=f"round_{N:02d}"`.
+
+#### Step 3 — Fresh Ephemeral Independent Judge (Spawn -> Deep Discovery -> Destroy)
 
 1. Call `relay_prepare_judge_brief` with `session_path`, `audit_json_path`, and `audit_md_path`.
-   This builds a zero-bias prompt containing Phase A (blind problem discovery), Phase B (user-
-   perspective rubric), and Phase C (prior failed-item regression check).
-2. Spawn a **brand-new read-only subagent** via `invoke_subagent` (e.g., `TypeName="research"`,
-   `Role="Round N Independent Acceptance Judge"`, `Prompt=<judge_brief>`). Note its returned
+2. Spawn a **brand-new read-only subagent** via `invoke_subagent` (`TypeName="research"`,
+   `Role=f"Round {N} Independent Acceptance Judge"`, `Prompt=<judge_brief>`). Save its
    `conversationId` as `judge_session_id`.
-   *(If visual inspection of a live web app is required, capture screenshots first and stage them
-   for read-only inspection, or use a dedicated fresh browser check before recording artifacts.)*
-3. Wait for the judge subagent's structured JSON verdict (`score`, `verdict`, `blind_issues`,
-   `criterion_judgments`, `met_criteria`, `gaps`, `next_plan_rationale`).
-4. **Destroy the judge immediately**: call `manage_subagents(Action="kill", ConversationIds=[judge_session_id])`
-   so it cannot carry bias into future rounds.
+3. Wait for its structured JSON verdict (`score`, `verdict`, `blind_issues`, `criterion_judgments`,
+   `completed_milestones`, `met_criteria`, `gaps`, `next_plan_rationale`).
+4. **Destroy the judge immediately**:
+   `manage_subagents(Action="kill", ConversationIds=[judge_session_id])`.
 
-### Step 4 — Record Verdict Under 6 Guardrails & Branch
+#### Step 4 — Record Verdict (Auto-Notify Phone) & Immediately Continue or Stop
 
-Call `relay_record_review` with:
-- `session_path`
-- `score`, `verdict`, `summary`
-- `judge_mode="fresh_ephemeral"`, `judge_session_id=<the killed subagent's conversationId>`
-- `blind_issues`, `criterion_judgments`, `met_criteria`, `gaps`, `next_plan_rationale`
-- `plan_path`, `checkpoint_path`, `audit_json_path`, `audit_md_path`
+Call `relay_record_review` with all fields from the judge (`completed_milestones`, `blind_issues`,
+`criterion_judgments`, `gaps`, `next_plan_rationale`, `judge_mode="fresh_ephemeral"`,
+`judge_session_id`, `plan_path`, `checkpoint_path`, `audit_json_path`, `audit_md_path`).
+*(This automatically sends a mobile progress notification via configured WeChat/Feishu channels.)*
 
-Then follow the returned decision:
-- `should_continue == True` (`recommended_action == "replan_and_run_next_round"`):
-  Immediately craft Round N+1's plan addressing every failed `must_pass` criterion, `critical`
-  blind issue, and remaining gap, then loop back to **Step 1**.
-- `effective_verdict == "accept"`:
-  Stop iterating and present the multi-round evolution table, fresh judge IDs per round, closed
-  gaps, and link to `report_path`.
-- `effective_verdict == "escalate"`:
-  Stop cleanly, explain `guardrail_override` / `stop_reason`, list remaining `open_gaps`, and
-  ask the user how to proceed.
+Then branch strictly on the returned decision:
+- **`auto_proceed_without_user_confirmation == True`** (i.e. `should_continue == True` and
+  `autonomous_mode == True`):
+  **Immediately loop back to Step 1 for Round N+1** — formulate the next round's plan from
+  `open_gaps` & `remaining_milestones` and dispatch it to Codex Desktop. Do NOT pause to ask the
+  user.
+- **`effective_verdict == "accept"`**:
+  Stop cleanly and present the final multi-round evolution report (score curve, completed
+  milestones, judge IDs, Git branch diff instructions, and `report_path`).
+- **`status == "stopped_deadline"` or `effective_verdict == "escalate"`**:
+  Stop cleanly, present the morning summary (`stop_reason`, progress so far, remaining gaps,
+  `report_path`), and leave clear resume commands for the user.

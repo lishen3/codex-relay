@@ -19,6 +19,7 @@ DEFAULT_NOTIFY_EVENTS: tuple[str, ...] = (
     "quota_resumed",
     "approval_required",
     "step_failed",
+    "round_progress",
     "paused",
     "finished",
     "test",

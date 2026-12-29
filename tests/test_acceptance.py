@@ -3,14 +3,18 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+import urllib.parse
 
 from codex_relay.audit import collect_audit_bundle, save_audit_bundle
+from codex_relay.config import RelayConfig
 from codex_relay.iteration import (
     create_iteration,
     load_iteration,
     prepare_judge_brief_for_session,
     record_round_review,
 )
+from codex_relay.mcp_server import RelayMcpServer
+from codex_relay.notifier import NotificationConfig, Notifier
 
 
 def test_fresh_judge_brief_generation_with_visual_artifacts_and_prior_failures(tmp_path: Path) -> None:
@@ -256,3 +260,172 @@ def test_guardrails_reject_missing_must_pass_judgments_and_missing_evidence_arti
     )
     assert d3["effective_verdict"] == "replan"
     assert "missing_evidence_artifacts" in (d3["guardrail_override"] or "")
+
+
+def test_autopilot_enforces_min_rounds_milestones_major_blind_and_notifies_each_round(tmp_path: Path) -> None:
+    """Autopilot mode prevents premature accept, forces deep discovery, and emits per-round phone reports."""
+    sent_messages: list[dict[str, str]] = []
+
+    def fake_post(url: str, body: bytes, headers: dict, timeout: float) -> tuple[int, str]:
+        parsed = urllib.parse.parse_qs(body.decode("utf-8"))
+        sent_messages.append({"title": parsed["title"][0], "desp": parsed["desp"][0]})
+        return 200, '{"code":0}'
+
+    notifier = Notifier(
+        NotificationConfig(serverchan_key="SCT_TEST_KEY"),
+        http_post=fake_post,
+    )
+
+    _, session_path, _ = create_iteration(
+        goal="Build complete store checkout",
+        desired_outcome="Production-ready checkout with full edge-case tests and zero UI clipping.",
+        milestones=["Core checkout API", "Edge cases & UI polish"],
+        cwd=tmp_path,
+        state_dir=tmp_path / "state",
+        acceptance_criteria=[
+            {"id": "func-01", "category": "functionality", "description": "Checkout succeeds", "must_pass": True},
+        ],
+        require_fresh_judge=True,
+        autonomous_mode=True,
+        min_rounds=2,
+        target_score=90.0,
+        max_rounds=6,
+        stagnation_limit=0,
+        reject_major_blind_issues=True,
+        notify_each_round=True,
+    )
+
+    brief1 = prepare_judge_brief_for_session(session_path)
+    assert "Desired Final Outcome" in brief1["judge_brief"]
+    assert "Continuous Deep-Discovery Mandate" in brief1["judge_brief"]
+    assert "Core checkout API" in brief1["judge_brief"]
+    assert brief1["remaining_milestones"] == ["Core checkout API", "Edge cases & UI polish"]
+
+    # Round 1: High score 92 & accept requested, but min_rounds=2 and 1 milestone still remaining -> must continue!
+    r1 = record_round_review(
+        session_path,
+        score=92.0,
+        verdict="accept",
+        summary="Core API done, edge cases remain.",
+        judge_mode="fresh_ephemeral",
+        judge_session_id="auto-judge-1",
+        criterion_judgments=[{"criterion_id": "func-01", "status": "pass", "evidence": "API works"}],
+        completed_milestones=["Core checkout API"],
+        required_checks_passed=True,
+        notifier=notifier,
+    )
+    assert r1["effective_verdict"] == "replan"
+    assert r1["should_continue"] is True
+    assert r1["auto_proceed_without_user_confirmation"] is True
+    assert "AUTOPILOT ACTIVE" in r1["next_round_directive"]
+    assert "min_rounds_not_reached" in (r1["guardrail_override"] or "")
+    assert "milestones_incomplete" in (r1["guardrail_override"] or "")
+    assert r1["remaining_milestones"] == ["Edge cases & UI polish"]
+    assert r1["notification_sent"] is True
+    assert "第 1 轮完成" in sent_messages[0]["title"]
+
+    # Round 2: All milestones done, min_rounds met, but major blind issue exists -> blocked by reject_major_blind_issues!
+    r2 = record_round_review(
+        session_path,
+        score=93.0,
+        verdict="accept",
+        summary="Polish done except one major issue.",
+        judge_mode="fresh_ephemeral",
+        judge_session_id="auto-judge-2",
+        blind_issues=[{"severity": "major", "area": "ui", "description": "Mobile button overlaps footer"}],
+        criterion_judgments=[{"criterion_id": "func-01", "status": "pass", "evidence": "ok"}],
+        completed_milestones=["Edge cases & UI polish"],
+        required_checks_passed=True,
+        notifier=notifier,
+    )
+    assert r2["effective_verdict"] == "replan"
+    assert "major_blind_issues" in (r2["guardrail_override"] or "")
+    assert r2["auto_proceed_without_user_confirmation"] is True
+
+    # Round 3: Clean pass -> accepted and final notification emitted!
+    r3 = record_round_review(
+        session_path,
+        score=96.0,
+        verdict="accept",
+        summary="All milestones & polish criteria cleanly verified.",
+        judge_mode="fresh_ephemeral",
+        judge_session_id="auto-judge-3",
+        criterion_judgments=[{"criterion_id": "func-01", "status": "pass", "evidence": "All green"}],
+        required_checks_passed=True,
+        notifier=notifier,
+    )
+    assert r3["effective_verdict"] == "accept"
+    assert r3["status"] == "accepted"
+    assert r3["auto_proceed_without_user_confirmation"] is False
+    assert r3["remaining_milestones"] == []
+    assert len(sent_messages) == 3
+    assert "终验收通过" in sent_messages[2]["title"]
+
+
+def test_autopilot_stops_gracefully_when_overnight_deadline_reached(tmp_path: Path) -> None:
+    virtual_now = [1800000000.0]
+
+    _, session_path, _ = create_iteration(
+        goal="Overnight refactor",
+        cwd=tmp_path,
+        state_dir=tmp_path / "state",
+        autonomous_mode=True,
+        min_rounds=3,
+        max_rounds=10,
+        max_runtime_hours=2.0,
+        notify_each_round=False,
+        clock_fn=lambda: virtual_now[0],
+    )
+    # Advance clock past the 2-hour deadline before recording Round 1 review.
+    virtual_now[0] += 9000.0
+    r1 = record_round_review(
+        session_path,
+        score=78.0,
+        verdict="replan",
+        summary="Good progress, more work left.",
+        required_checks_passed=True,
+        clock_fn=lambda: virtual_now[0],
+    )
+    assert r1["status"] == "stopped_deadline"
+    assert r1["should_continue"] is False
+    assert r1["recommended_action"] == "deliver_morning_report"
+    assert "night_deadline_reached" in (r1["guardrail_override"] or "")
+
+
+def test_mcp_autopilot_iteration_init_and_record_review(tmp_path: Path) -> None:
+    server = RelayMcpServer(RelayConfig(codex_home=tmp_path / ".codex", state_dir=tmp_path / "state"))
+    init_res = server.call_tool(
+        "relay_iteration_init",
+        {
+            "goal": "Polish full app overnight",
+            "desired_outcome": "Zero bugs, crisp UI, full test coverage",
+            "milestones": ["M1: Core", "M2: Polish"],
+            "cwd": str(tmp_path),
+            "acceptance_criteria": ["All tests green"],
+            "autonomous_mode": True,
+            "min_rounds": 2,
+            "max_rounds": 10,
+            "stop_at": "08:00",
+            "notify_each_round": False,
+        },
+    )
+    assert init_res["autonomous_mode"] is True
+    assert init_res["min_rounds"] == 2
+    assert init_res["milestones"] == ["M1: Core", "M2: Polish"]
+    assert init_res["deadline_label"] == "stop_at=08:00"
+
+    rev = server.call_tool(
+        "relay_record_review",
+        {
+            "session_path": init_res["session_path"],
+            "score": 82,
+            "verdict": "replan",
+            "judge_mode": "fresh_ephemeral",
+            "judge_session_id": "mcp-auto-1",
+            "completed_milestones": ["M1: Core"],
+            "gaps": ["Finish M2 polish"],
+            "required_checks_passed": True,
+        },
+    )
+    assert rev["auto_proceed_without_user_confirmation"] is True
+    assert rev["remaining_milestones"] == ["M2: Polish"]
